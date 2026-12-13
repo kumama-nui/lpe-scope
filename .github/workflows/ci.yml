@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux syntax and CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate Bash script
+        shell: bash
+        run: |
+          bash -n linux/lpe-scope.sh
+          bash linux/lpe-scope.sh --version
+          bash linux/lpe-scope.sh --help >/dev/null
+
+  windows:
+    name: Windows synthetic report test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate PowerShell script without live enumeration
+        shell: pwsh
+        run: .\tests\Test-WindowsLpeScope.ps1
