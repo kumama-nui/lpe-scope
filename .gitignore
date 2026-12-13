@@ -1,0 +1,13 @@
+# Generated reports
+*.lpe-scope.txt
+*.lpe-scope.html
+*.lpe-scope.json
+report.txt
+report.html
+report.json
+
+# Editor and OS metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
