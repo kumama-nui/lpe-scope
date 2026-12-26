@@ -50,3 +50,4 @@ collect_suid_and_capabilities
 printf 'Linux compact view, reports, color, quoting, redaction and candidate tests: PASS\n'
 bash "$root/tests/test-linux-coverage.sh"
 bash "$root/tests/test-linux-credentials.sh"
+bash "$root/tests/test-linux-readers.sh"

@@ -1,4 +1,4 @@
-# LPE-Scope Windows v1.3
+# LPE-Scope Windows v1.4
 
 OSCP形式のWindows LPE調査を、**優先度 → 根拠 → 次の確認コマンド**の順で表示します。Windows PowerShell 5.1以降で動く単一スクリプトです。
 
@@ -57,7 +57,7 @@ OSCP形式のWindows LPE調査を、**優先度 → 根拠 → 次の確認コ�
 
 クレデンシャル探索では、空欄・変数参照・明らかな仮値・サンプル／testファイル・依存ライブラリを除外し、同じファイルを1件にまとめます。従来の「履歴やconfigが存在するだけ」の候補は内容ベースに置き換えました。読めない文書は、名前が認証情報に関係しそうな場合だけ別の手動確認候補へ統合します。
 
-Office/ZIP/gzipは.NETで読み、ファイルを展開しません。PDFは`pdftotext.exe`が存在する場合に先頭20ページを確認します。通常のOffice内容検索にOffice本体やPythonは不要です。`-Mode Full`は探索量の上限を増やすもので、探索の有効化には不要です。JSONの`CredentialHunt`には確認数・検出ファイル数・未確認／制限の情報も入ります。
+Office/ZIP/gzipは.NETで読み、ファイルを展開しません。PDFは`pdftotext.exe`があれば先頭20ページ、なければ.NETの簡易readerで読めるtextを確認します。簡易PDF結果はpartialと明示します。Office本体・Python・追加インストールは不要です。確認コマンドは同じスクリプトで該当箇所だけを表示します。`-Mode Full`は探索量の上限を増やすもので、探索の有効化には不要です。JSONの`CredentialHunt`には確認数・検出ファイル数・未確認／制限の情報も入ります。詳細は[credential探索の範囲と制限](credentials-ja.md)を参照してください。
 
 ## 次のコマンド
 

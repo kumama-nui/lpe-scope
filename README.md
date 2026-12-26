@@ -2,12 +2,14 @@
 
 A compact Linux and Windows LPE reconnaissance helper for OSCP-style labs. Each candidate comes with **priority, evidence, and ready-to-copy next commands**.
 
-## v1.3: credential hunting on by default
+## v1.4: credential hunting without extra installs
 
 - Both platforms inspect **configs, histories, documents and backups** for concrete credential signals. No hunting flag is required.
 - Findings include the file, line or document/archive member, match type and a manual inspection command. Values are withheld; repeated matches in one file are merged.
 - Empty values, variable references, obvious placeholders, sample/test files, dependency folders and ordinary history entries are suppressed.
-- Office documents, ZIP entries and gzip text are read without extracting files. PDF text uses an installed `pdftotext`; credential-themed documents that cannot be parsed are grouped for manual review.
+- Linux retains content checks without Python: awk/od handle text and UTF-16, existing unzip handles Office/ZIP, and existing gzip handles compressed text.
+- PDF uses installed `pdftotext` when available, otherwise a bounded simple-text reader. Partial results are labelled; credential-themed documents that remain unconfirmed are grouped for manual review.
+- Next commands use the same single-file script to display a small excerpt without running a scan or requiring a missing converter.
 - **No display arguments needed:** ANSI colors, top 10 candidates and next commands are enabled by default, including remote shells.
 - Linux follows root cron/run-parts, interpreter scripts, literal working directories, job-specific PATH and writable replacement parents. SUID/capability scans also cover eligible local mounts.
 - Windows checks service-object configuration rights, stopped/manual services, registered ServiceDll paths and wrapper scripts. Task scripts use an explicit working directory when available.
@@ -38,7 +40,9 @@ Windows (Windows PowerShell 5.1+):
 
 Color is on by default. `NO_COLOR=1`, `--no-color` or `-NoColor` can disable it. Reports are saved only when requested; text/JSON reports contain no ANSI sequences.
 
-Linux uses Python 3 for richer content and document parsing, with basic text checks when Python is unavailable. Windows uses built-in .NET readers for text/Office/ZIP/gzip. PDF text needs `pdftotext` / `pdftotext.exe`; nothing is installed or downloaded automatically. [Credential hunting coverage and limits / 日本語](docs/credentials-ja.md)
+Linux uses Python 3's standard library when available and automatically falls back to existing native utilities. Without Python, Office/ZIP needs an existing Info-ZIP `unzip`, gzip needs `gzip`, and compressed PDF streams need an existing Perl with `IO::Uncompress::Inflate`; uncompressed PDF text uses awk alone. Windows uses built-in .NET readers for text/Office/ZIP/gzip and simple PDF text. Neither Python nor `pdftotext` is mandatory. Nothing is installed or downloaded. [Credential hunting coverage and limits / 日本語](docs/credentials-ja.md)
+
+The simple PDF readers support literal/hex text and single Flate streams, not OCR, custom font/CMap decoding, object streams or every PDF layout. They skip encrypted PDFs and mark extracted text as **partial**. An unmatched PDF is not proof that it contains no credentials.
 
 | Display | Linux | Windows |
 |---|---|---|
@@ -100,7 +104,7 @@ bash tests/test-linux.sh
 
 Tests use synthetic data: no live target scans. They cover positive and negative cron/PATH/wildcard cases, mount exclusions, service DACLs, exact data rights, task working directories, grouping, default colors, commands, complete reports, escaping and redaction. Windows tests include Windows PowerShell 5.1.
 
-Both platforms also share credential matcher fixtures and test actual Office/ZIP/gzip files, UTF-16, variable/placeholder exclusions, archive limits, XML declaration rejection, filenames containing quotes and withholding values. Linux exercises PDF extraction when its reader is available and verifies isolated Python imports.
+Both platforms share credential and original PDF fixtures. Tests cover actual Office/ZIP/gzip files, UTF-16, variable/placeholder exclusions, archive limits, XML declaration rejection, quoted filenames and withheld values. Linux tests isolate PATH to remove Python/pdftotext/Perl/iconv and execute emitted confirmation commands. PDF tests cover compressed streams, split/escaped/hex text, protected/unsupported/corrupt input and expansion limits. No live host enumeration is needed.
 
 ## Guides and references
 

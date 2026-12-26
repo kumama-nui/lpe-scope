@@ -6,7 +6,12 @@ set -uo pipefail
 umask 077
 export LC_ALL=C
 
-VERSION="1.3.0"
+VERSION="1.4.0"
+SELF_PATH=${BASH_SOURCE[0]}
+[[ $SELF_PATH == /* ]] || SELF_PATH="$PWD/$SELF_PATH"
+INSPECT_FILE=""
+INSPECT_MEMBER=text
+INSPECT_LINE=1
 MODE="quick"
 MAX_ITEMS=80
 COMMAND_TIMEOUT=6
@@ -61,6 +66,9 @@ Options:
   --all-findings         Show every candidate in the terminal
   --color auto|always|never  ANSI color is enabled by default, including remote shells
   --demo                Synthetic output only; no host enumeration
+  --inspect-file FILE   Display one bounded excerpt; no scan (used by next commands)
+  --member NAME         Text/document member selected by the next command
+  --line N              Extracted text line for the excerpt (default: 1)
   -h, --help            Show help
   -V, --version         Show version
 
@@ -86,6 +94,13 @@ is_uint() {
 
 while (($#)); do
   case "$1" in
+    --inspect-file|--member|--line)
+      inspect_option=$1; shift; (($#)) || die "$inspect_option requires a value"
+      case "$inspect_option" in
+        --inspect-file) INSPECT_FILE=$1 ;;
+        --member) INSPECT_MEMBER=$1 ;;
+        --line) is_uint "$1" && ((10#$1 > 0 && 10#$1 <= 20000)) || die '--line must be 1..20000'; INSPECT_LINE=$((10#$1)) ;;
+      esac ;;
     --quick) MODE="quick" ;;
     --full) MODE="full" ;;
     --report)
@@ -800,61 +815,424 @@ collect_suid_and_capabilities() {
 }
 
 credential_check_commands() {
-  local path=$1 source=$2 line=$3 quoted start
-  quoted=$(shell_quote "$path")
-  start=$((line > 2 ? line - 2 : 1))
-  case "$source" in
-    text) printf "sed -n '%s,%sp' -- %s" "$start" "$((line + 4))" "$quoted" ;;
-    'PDF text'*) printf "pdftotext -f 1 -l 20 -layout -nopgbrk %s - | sed -n '%s,%sp'" "$quoted" "$start" "$((line + 4))" ;;
-    'gzip text') printf "gzip -cd -- %s | sed -n '%s,%sp'" "$quoted" "$start" "$((line + 4))" ;;
-    file) printf 'ls -l -- %s\nfile -- %s' "$quoted" "$quoted" ;;
-    xl/worksheets/*) printf "python3 -I -B -c '%s' %s %s" 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); names=[sys.argv[2],"xl/sharedStrings.xml"]; print("\n".join(z.read(n).decode("utf-8","replace") for n in names if n in z.namelist())); z.close()' "$quoted" "$(shell_quote "$source")" ;;
-    *) printf "python3 -I -B -c '%s' %s %s" 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(z.read(sys.argv[2]).decode("utf-8", "replace")); z.close()' "$quoted" "$(shell_quote "$source")" ;;
-  esac
+  local path=$1 source=$2 line=$3
+  if [[ $source == file ]]; then
+    printf 'ls -l -- %s' "$(shell_quote "$path")"
+    have file && printf '\nfile -- %s' "$(shell_quote "$path")"
+  else
+    printf 'bash %s --inspect-file %s --member %s --line %s' "$(shell_quote "$SELF_PATH")" "$(shell_quote "$path")" "$(shell_quote "$source")" "$line"
+  fi
+}
+
+credential_inspect_file() {
+  local path=$INSPECT_FILE source=$INSPECT_MEMBER size MODE=inspect
+  [[ -f $path && ! -L $path && -r $path ]] || die 'inspection requires a readable regular file'
+  size=$(stat -Lc %s -- "$path") || return 1
+  ((size <= 8388608)) || die 'inspection file limit is 8 MiB'
+  if have python3; then
+    credential_python_scan "$path" "$source" "$INSPECT_LINE"
+  else
+    case "${path,,}" in *.zip|*.docx|*.xlsx|*.pptx|*.odt|*.ods) credential_zip_index "$path" >/dev/null || die 'archive reader unavailable or unsupported archive' ;; esac
+    credential_native_part "$path" "$source" | awk -v n="$INSPECT_LINE" 'NR>=n-2 && NR<=n+4 { gsub(/[\001-\010\013\014\016-\037\177]/,"?"); print substr($0,1,16384) }'
+  fi
+}
+
+credential_match_stream() {
+  awk -v name="${1:-text}" 'function trim(v) { sub(/^[ \t\r\n]+/,"",v); sub(/[ \t\r\n]+$/,"",v); return v }
+function value_at(v, q,p) {
+    v=trim(v); q=substr(v,1,1)
+    if(q=="\042" || q=="\047") { v=substr(v,2); p=index(v,q); if(!p) return ""; return substr(v,1,p-1) }
+    sub(/[ \t\r\n;,<>\042\047\])}].*$/, "",v); return v
+}
+function literal(v, low) {
+    v=trim(v); low=tolower(v)
+    if(v=="" || low ~ /^(null|none|true|false|undefined|changeme|change_me|changeit|example|dummy|redacted|required|optional|disabled|enabled|string|this|that|the|not|must|should|never|please|not.set|your[_-].*|insert[_-].*|replace[_-].*|sample[_-].*|\*+|\?+|xxx+|\.\.\.+|!vault|!env)$/) return 0
+    if(v ~ /^\$[A-Za-z_][A-Za-z0-9_]*$|\$\{|\$\(|%[A-Za-z_][A-Za-z0-9_]*%|\{\{|\}\}|^<|^\[|^\(|^@[({]|^\//) return 0
+    return low !~ /process\.env|os\.environ|os\.getenv|getenv\(|getpass\(|read-host|convertto-|^enc\(/
+}
+function after_pattern(line, pattern, low,tail) {
+    low=tolower(line)
+    while(match(low,pattern)) {
+        tail=substr(line,RSTART+RLENGTH)
+        if(literal(value_at(tail))) return 1
+        line=tail; low=tolower(line)
+    }
+    return 0
+}
+function csv(line, a, i,c,q,n,v) {
+    n=1; q=0; v=""
+    for(i=1;i<=length(line);i++) {
+        c=substr(line,i,1)
+        if(c=="\042") { if(q && substr(line,i+1,1)=="\042") { v=v c; i++ } else q=!q }
+        else if(c=="," && !q) { a[n++]=trim(v); v="" }
+        else v=v c
+    }
+    a[n]=trim(v); return n
+}
+BEGIN {
+    hits=0; column=0; pending=0
+    key="([a-z0-9_.-]*(password|passwd|secret|token)|([a-z0-9]+[_-])?(pass|pwd|api[_-]?key))"
+}
+NR>20000 || length($0)>16384 || /^[ \t]*(#|\/\/|;|<!--)/ { next }
+{
+    line=$0; low=tolower(line); reason=""
+    if(pending) {
+        nextvalue=line; sub(/^[ \t]*<[Vv]alue>[ \t]*/,"",nextvalue)
+        v=value_at(nextvalue); remaining=nextvalue; sub(/^[ \t]*/,"",remaining)
+        if(literal(v) && (remaining==v || remaining ~ /<\/[Vv]alue>[ \t]*$/ || remaining ~ /^[\042\047]/)) reason="labelled password value"
+        pending=0
+    }
+    if(line ~ /-----BEGIN ((RSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----/) reason="private-key material (contents withheld)"
+    if(after_pattern(line, "(^|[^a-z0-9_])" key "[\042\047]?[ \t]*\\]?[ \t]*[:=][ \t]*")) reason="literal credential assignment"
+    if(!reason && match(low, /[a-z][a-z0-9+.-]*:\/\/[^ \t\/:@]+:/)) {
+        uri=substr(line,RSTART+RLENGTH); p=index(uri,"@"); if(p>1 && literal(substr(uri,1,p-1))) reason="credential in connection URI"
+    }
+    if(!reason && after_pattern(line,"(--password|--passwd|/pass(word)?)[=:\t ]+")) reason="literal password argument"
+    if(!reason && after_pattern(line,"define[ \t]*\\([ \t]*[\042\047]" key "[\042\047][ \t]*,[ \t]*")) reason="literal password definition"
+    if(!reason && after_pattern(line,"<(password|passwd|pwd|secret|token)>[ \t]*(<value>)?[ \t]*")) reason="XML credential value"
+    if(!reason && after_pattern(line,"(key|name)[ \t]*=[ \t]*[\042\047]" key "[\042\047][^>]*value[ \t]*=[ \t]*")) reason="XML credential setting"
+    if(!reason && low ~ /convertto-securestring/ && low ~ /-asplaintext/ && after_pattern(line,"convertto-securestring[ \t]+")) reason="plaintext SecureString input"
+    if(!reason && low ~ /(^|[ \t])(mysql|mysqldump|sshpass)([ \t]|$)/ && match(line,/(^|[ \t])-p[ \t]*/)) {
+        v=value_at(substr(line,RSTART+RLENGTH)); if(literal(v) && v !~ /^-/) reason="literal password in client history"
+    }
+    if(!reason && low ~ /(^|[ \t])(curl|wget)([ \t]|$)/ && match(line,/(^|[ \t])(-u|--user)[ \t]+[\042\047]?[^ \t:\042\047]+:/)) {
+        if(literal(value_at(substr(line,RSTART+RLENGTH)))) reason="literal user/password client argument"
+    }
+    if(!reason && low ~ /net(\.exe)?[ \t]+use[ \t]/ && low ~ /\/user:/ && match(low,/use[ \t]+\\\\[^ \t]+[ \t]+/)) {
+        if(literal(value_at(substr(line,RSTART+RLENGTH)))) reason="literal network-logon history argument"
+    }
+    if(!reason && name ~ /\.netrc$/ && after_pattern(line,"password[ \t]+")) reason="netrc password entry"
+    if(!reason && name ~ /\.pgpass$/) { count=split(line,fields,":"); if(count==5 && literal(fields[5])) reason="pgpass authentication entry" }
+    n=csv(line,cells); user=0; pass=0
+    for(i=1;i<=n;i++) { cell=tolower(cells[i]); if(cell=="password") pass=i; if(cell ~ /^(user|username|account|login)$/) user=1 }
+    if(user && pass) column=pass
+    else if(column>0 && n>=column && literal(cells[column])) reason="credential table row"
+    if(reason!="" && hits<3) { printf "%d\t%s\n",NR,reason; hits++ }
+    if(low ~ /(password[ \t]*:|<password>)[ \t]*$/) pending=1
+}'
+}
+
+credential_xml_text() {
+  awk 'function hex(v, i,n,d) { n=0; v=tolower(v); for(i=1;i<=length(v);i++) { d=index("0123456789abcdef",substr(v,i,1))-1; if(d<0)return -1; n=n*16+d } return n }
+function utf8(n) {
+    if(n<0 || n>1114111)return "?"
+    if(n<128)return sprintf("%c",n)
+    if(n<2048)return sprintf("%c%c",192+int(n/64),128+n%64)
+    if(n<65536)return sprintf("%c%c%c",224+int(n/4096),128+int(n/64)%64,128+n%64)
+    return sprintf("%c%c%c%c",240+int(n/262144),128+int(n/4096)%64,128+int(n/64)%64,128+n%64)
+}
+function decode(v, p,entity,n) {
+    while(match(v,/&#(x[0-9a-fA-F]+|[0-9]+);/)) { entity=substr(v,RSTART+2,RLENGTH-3); n=(substr(entity,1,1)=="x" ? hex(substr(entity,2)) : entity+0); v=substr(v,1,RSTART-1) utf8(n) substr(v,RSTART+RLENGTH) }
+    gsub(/&lt;/,"<",v); gsub(/&gt;/,">",v); gsub(/&quot;/,"\042",v); gsub(/&apos;/,"\047",v); gsub(/&amp;/,"\\&",v); return v
+}
+function attr(tag,key, v,q,p) { if(!match(tag,key "[ \t]*=[ \t]*[\042\047]"))return ""; q=substr(tag,RSTART+RLENGTH-1,1); v=substr(tag,RSTART+RLENGTH); p=index(v,q); return p ? substr(v,1,p-1) : "" }
+function quote(v) { gsub(/\042/,"\042\042",v); return "\042" v "\042" }
+BEGIN { RS="<"; part="doc"; sharedCount=0; column=0; maxcol=0; collecting=0; out="" }
+{
+    if(NR>50000)exit 65
+    p=index($0,">"); if(!p)next
+    tag=substr($0,1,p-1); text=substr($0,p+1)
+    if(tag ~ /^!(DOCTYPE|ENTITY)/)exit 65
+    if(tag=="LPE_SHARED") { part="shared"; next }
+    if(tag=="LPE_SHEET") { part="sheet"; next }
+    local=tag; sub(/^[^ \t:]*:/,"",local); sub(/[ \t\/].*$/,"",local)
+    closing=(substr(tag,1,1)=="/"); stripped=tag; sub(/^\//,"",stripped); sub(/^[^ \t:]*:/,"",stripped); sub(/[ \t\/].*$/,"",stripped)
+    if(part=="sheet") {
+        if(!closing && stripped=="row") { delete cells; maxcol=0; column=0 }
+        if(!closing && stripped=="c") {
+            reference=attr(tag,"r"); letters=reference; gsub(/[0-9]/,"",letters); column=0
+            for(i=1;i<=length(letters);i++)column=column*26+index("ABCDEFGHIJKLMNOPQRSTUVWXYZ",toupper(substr(letters,i,1)))
+            if(column<1)column=maxcol+1
+            type=attr(tag,"t"); celltext=""
+        }
+        if(!closing && (stripped=="t" || stripped=="v"))celltext=celltext decode(text)
+        if(closing && stripped=="c" && column<=256) { cells[column]=(type=="s" ? shared[celltext+0] : celltext); if(column>maxcol)maxcol=column }
+        if(closing && stripped=="row") { for(i=1;i<=maxcol;i++)printf "%s%s",(i>1 ? "," : ""),quote(cells[i]); printf "\n" }
+        next
+    }
+    if(!closing && stripped=="si") { value=""; collecting=1 }
+    if(!closing && stripped=="t" && collecting)value=value decode(text)
+    if(closing && stripped=="si") { if(part=="shared")shared[sharedCount++]=value; else print value; collecting=0 }
+    if(part=="shared")next
+    if(!closing && (stripped=="t" || stripped=="p" || stripped=="span"))printf "%s",decode(text)
+    if(closing && (stripped=="p" || stripped=="table-row"))printf "\n"
+}'
+}
+
+credential_utf16_text() {
+  # od + awk keep UTF-16 usable even when iconv is not installed.
+  od -An -v -tu1 | awk '
+    function emit(n) {
+      if(n<128)printf "%c",n
+      else if(n<2048)printf "%c%c",192+int(n/64),128+n%64
+      else if(n<65536)printf "%c%c%c",224+int(n/4096),128+int(n/64)%64,128+n%64
+      else printf "%c%c%c%c",240+int(n/262144),128+int(n/4096)%64,128+int(n/64)%64,128+n%64
+    }
+    { for(i=1;i<=NF;i++) {
+        if(!have) { first=$i; have=1; continue }
+        if(!bom) { if(first==255 && $i==254)little=1; else if(first!=254 || $i!=255)exit 65; bom=1; have=0; continue }
+        n=(little ? first+256*$i : 256*first+$i); have=0
+        if(n>=55296 && n<=56319) { high=n; continue }
+        if(n>=56320 && n<=57343) { if(!high)exit 65; n=65536+(high-55296)*1024+n-56320; high=0 }
+        else if(high)exit 65
+        emit(n)
+    }}
+    END { if(have || high)exit 65 }'
+}
+
+credential_text_file() {
+  local path=$1 bom
+  bom=$(od -An -tx1 -N2 -- "$path" 2>/dev/null | tr -d ' \n')
+  if [[ $bom == fffe || $bom == feff ]]; then
+    head -c 1048576 -- "$path" | credential_utf16_text
+  else
+    # Binary files do not supply plain-text credential signals.
+    if od -An -tu1 -N256 -- "$path" | awk '{for(i=1;i<=NF;i++)if($i==0)exit 1}'; then
+      head -c 1048576 -- "$path"
+    else return 65; fi
+  fi
 }
 
 credential_fallback_matches() {
-  # Core text checks remain available without Python; no matched value is emitted.
-  head -c 1048576 -- "$1" 2>/dev/null | awk '
-    BEGIN { hits=0 }
-    /^[ \t]*(#|\/\/|;|<!--)/ { next }
-    length($0)>16384 { next }
-    {
-      low=tolower($0); reason=""
-      if($0 ~ /-----BEGIN ((RSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----/) reason="private-key material (contents withheld)"
-      if(match(low, /([a-z0-9_.-]*(password|passwd|secret|token)|pwd|pass|api[_-]?key)[\042\047]?[ \t]*[:=][ \t]*/)) {
-        value=substr($0,RSTART+RLENGTH); sub(/^[\042\047]/,"",value); sub(/[\042\047;, \t].*$/,"",value)
-        if(value!="" && value !~ /(^\$[a-zA-Z_][a-zA-Z0-9_]*$|\$\{|\$\(|%[a-zA-Z_][a-zA-Z0-9_]*%|[<{(])/ && tolower(value) !~ /^(os\.environ|process\.env|read-host|convertto-)/ && tolower(value) !~ /^(null|none|true|false|undefined|changeme|change_me|changeit|example|dummy|redacted|required|optional|disabled|enabled|string|this|that|the|not|must|should|never|please|your[_-].*|sample[_-].*|\*+|\?+|x{3,}|!vault|!env)$/) reason="literal credential assignment"
-      }
-      if(reason!="") { printf "%d\t%s\n",NR,reason; if(++hits>=3) exit }
+  credential_text_file "$1" | credential_match_stream "${1##*/}"
+}
+
+credential_pdf_streams() {
+  local path=$1
+  LC_ALL=C grep -aq '/Encrypt' -- "$path" && return 65
+  if have perl; then
+    env -u PERL5OPT -u PERL5LIB -u PERLLIB perl -T - "$path" <<'LPE_PDF_PERL'
+use strict;
+use warnings;
+BEGIN { @INC = grep { defined($_) && $_ ne '.' } @INC; }
+alarm 4;
+open my $f, '<:raw', $ARGV[0] or exit 65;
+my $pdf=''; read($f,$pdf,8388609); close $f;
+exit 65 if length($pdf)>8388608 || $pdf !~ /^%PDF-/ || $pdf =~ /\/Encrypt\b/;
+my $has_inflate = eval { require IO::Uncompress::Inflate; 1 };
+my ($count,$total)=(0,0);
+while ($pdf =~ /(?:\r?\n|\r)stream(?:\r\n|\n|\r)(.*?)endstream/sg) {
+    last if ++$count>32;
+    my $data=$1; my $begin=$-[0]; my $head=substr($pdf,0,$begin);
+    my $object=rindex($head,'obj'); $head=substr($head,$object+3);
+    next if $head =~ /\/Subtype\s*\/Image/;
+    if ($head =~ /\/Length\s+(\d+)(?!\d)/ && $' !~ /^\s+\d+\s+R/) {
+        $data=substr($data,0,$1) if $1<=length($data);
+    }
+    if ($head =~ /\/Filter\b/) {
+        next unless $has_inflate && $head =~ /\/Filter\s*(?:\/FlateDecode\b|\[\s*\/FlateDecode\s*\])/;
+        my $z=IO::Uncompress::Inflate->new(\$data); next unless $z;
+        my $plain=''; my $chunk='';
+        while(length($plain)<=1048576) { my $n=$z->read($chunk,4096); last if !defined($n) || $n<=0; $plain.=$chunk; }
+        $z->close(); $data=$plain;
+    }
+    next if length($data)>1048576;
+    $total+=length($data); last if $total>4194304;
+    print $data,"\034";
+}
+LPE_PDF_PERL
+  else
+    # Minimal reader: unfiltered PDF streams only; no decompression is guessed.
+    head -c 8388608 -- "$path" | awk 'BEGIN { RS="endstream"; count=0; total=0 }
+      { if(++count>32)exit
+        if(!match($0,/(\r?\n|\r)stream(\r\n|\n|\r)/))next
+        header=substr($0,1,RSTART-1); data=substr($0,RSTART+RLENGTH)
+        sub(/^.*obj/,"",header)
+        if(header ~ /\/Filter|\/Subtype[ \t]*\/Image/ || length(data)>1048576)next
+        total+=length(data); if(total>4194304)exit
+        printf "%s\034",data
+      }'
+  fi
+}
+
+credential_pdf_native_text() {
+  credential_pdf_streams "$1" | awk 'function hex(v, i,n,d) { n=0; v=tolower(v); for(i=1;i<=length(v);i++) { d=index("0123456789abcdef",substr(v,i,1))-1; if(d<0)return -1; n=n*16+d }return n }
+function string_value(s, i,c,n,q,depth,v) {
+    v=""; depth=1
+    for(i=2;i<=length(s);i++) {
+        c=substr(s,i,1)
+        if(c=="\\") {
+            c=substr(s,++i,1)
+            if(c ~ /[0-7]/) { n=c; for(q=0;q<2 && substr(s,i+1,1) ~ /[0-7]/;q++)n=n substr(s,++i,1); c=sprintf("%c",oct(n)) }
+            else if(c=="n")c="\n"; else if(c=="r")c="\r"; else if(c=="t")c="\t"; else if(c=="b")c=""; else if(c=="f")c="\n"
+            else if(c=="\n")continue
+            else if(c=="\r") { if(substr(s,i+1,1)=="\n")i++; continue }
+            v=v c; continue
+        }
+        if(c=="(")depth++
+        if(c==")") { depth--; if(!depth) { consumed=i; return v } }
+        v=v c
+    }
+    consumed=length(s); return ""
+}
+function oct(v,i,n) { n=0; for(i=1;i<=length(v);i++)n=n*8+substr(v,i,1); return n }
+function decode(s, i,n,v) {
+    # ASCII and BOM-prefixed ASCII UTF-16 are supported by the minimal awk reader.
+    if(substr(s,1,2)==sprintf("%c%c",254,255)) { v=""; for(i=3;i<length(s);i+=2) { if(substr(s,i,1)!=sprintf("%c",0))return ""; v=v substr(s,i+1,1) }return v }
+    if(index(s,sprintf("%c",0)))return ""
+    return s
+}
+function text_stream(s, i,c,j,word,pending,v,active,arr) {
+    pending=""; active=0; arr=0
+    for(i=1;i<=length(s);) {
+        c=substr(s,i,1)
+        if(c=="%") { j=index(substr(s,i),"\n"); if(!j)break; i+=j; continue }
+        if(c=="/") { i++; while(i<=length(s) && substr(s,i,1) !~ /[ \t\r\n()<>\[\]{}\/%]/)i++; continue }
+        if(c=="(") { v=string_value(substr(s,i)); i+=consumed; if(active)pending=pending decode(v); continue }
+        if(c=="<" && substr(s,i+1,1)!="<") {
+            j=index(substr(s,i+1),">"); if(!j)break
+            v=substr(s,i+1,j-1); gsub(/[ \t\r\n]/,"",v); out=""
+            if(v !~ /[^0-9a-fA-F]/) { if(length(v)%2)v=v "0"; for(k=1;k<=length(v);k+=2)out=out sprintf("%c",hex(substr(v,k,2))) }
+            if(active)pending=pending decode(out); i+=j+1; continue
+        }
+        if(c=="[") { arr=1; i++; continue }; if(c=="]") { arr=0; i++; continue }
+        if(c ~ /[ \t\r\n<>\/]/) { i++; continue }
+        word=substr(s,i); sub(/[ \t\r\n()[\]<>\/].*$/,"",word); if(word=="") { i++; continue }; i+=length(word)
+        if(word=="BT") { active=1; pending=""; continue }
+        if(word=="ET") { if(active)printf "\n"; active=0; pending=""; continue }
+        if(!active)continue
+        if(word=="Tj" || word=="TJ" || word=="\047" || word=="\042") { if(word=="\047" || word=="\042")printf "\n"; printf "%s",pending; pending="" }
+        else if(word=="Td" || word=="TD" || word=="T*" || word=="Tm") { printf "\n"; pending="" }
+        else if(arr && word ~ /^-[0-9.]+$/ && word+0<=-120)pending=pending " "
+    }
+}
+BEGIN { RS="\034" }
+{ if(length($0)<=1048576)text_stream($0) }'
+}
+
+credential_zip_index() {
+  local path=$1 info count
+  have unzip || return 65
+  info=$(run_limited_quiet unzip -Z -v "$path" </dev/null | head -c 2097152) || return 65
+  # Refuse encrypted archives before invoking any member reader.
+  grep -Eqi 'security status:[[:space:]]*encrypted' <<<"$info" && return 65
+  count=$(grep -c '^Central directory entry #' <<<"$info" || true)
+  ((count > 0 && count <= 1024)) || return 65
+  run_limited_quiet unzip -l "$path" </dev/null | head -c 1048576 | awk '
+    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9-]+$/ && $3 ~ /^[0-9:]+$/ {
+      size=$1; name=$0; sub(/^[ \t]*[0-9]+[ \t]+[0-9-]+[ \t]+[0-9:]+[ \t]+/,"",name)
+      if(name !~ /[\t\r]/)printf "%s\t%s\n",size,name
     }'
 }
 
+credential_zip_member() {
+  local path=$1 member=$2
+  [[ $member != -* && $member != /* && $member != *'..'* && $member != *'['* && $member != *']'* && $member != *'?'* && $member != *'*'* && $member != *$'\n'* && $member != *$'\r'* && $member != *$'\t'* ]] || return 65
+  run_limited_quiet unzip -p "$path" "$member" </dev/null | head -c 1048576
+}
+
+credential_decode_stream() {
+  # Bounded archive/gzip input, including BOM UTF-16; reject binary NULs before emitting.
+  od -An -v -tu1 | awk '
+    function emit(n) {
+      if(n==0) { binary=1; return }
+      if(n<128)out=out sprintf("%c",n)
+      else if(n<2048)out=out sprintf("%c%c",192+int(n/64),128+n%64)
+      else if(n<65536)out=out sprintf("%c%c%c",224+int(n/4096),128+int(n/64)%64,128+n%64)
+      else out=out sprintf("%c%c%c%c",240+int(n/262144),128+int(n/4096)%64,128+int(n/64)%64,128+n%64)
+    }
+    function byte(n) {
+      if(!wide) { if(n==0)binary=1; else out=out sprintf("%c",n); return }
+      if(!half) { first=n; half=1; return }
+      code=little ? first+256*n : 256*first+n; half=0
+      if(high) { if(code>=56320 && code<=57343)emit(65536+(high-55296)*1024+code-56320); else binary=1; high=0 }
+      else if(code>=55296 && code<=56319)high=code
+      else if(code>=56320 && code<=57343)binary=1
+      else emit(code)
+    }
+    { for(i=1;i<=NF;i++) {
+        n=$i; count++
+        if(count==1) { initial=n; continue }
+        if(count==2) { if(initial==255 && n==254) { wide=1; little=1; continue }; if(initial==254 && n==255) { wide=1; continue }; byte(initial) }
+        byte(n)
+        if(count>1048576 || length(out)>2097152) { binary=1; exit }
+    } }
+    END { if(count==1)byte(initial); if(binary || half || high)exit 65; printf "%s",out }'
+}
+
+credential_native_part() {
+  local path=$1 source=$2
+  case "$source" in
+    text) credential_text_file "$path" ;;
+    'gzip text') have gzip || return 65; run_limited_quiet gzip -cd -- "$path" | head -c 1048576 | credential_decode_stream ;;
+    'PDF simple text (partial)') credential_pdf_native_text "$path" ;;
+    'PDF text (pages 1-20)') run_limited_quiet pdftotext -f 1 -l 20 -layout -nopgbrk "$path" - | head -c 1048576 ;;
+    xl/worksheets/*)
+      { printf '<LPE_SHARED>'; credential_zip_member "$path" xl/sharedStrings.xml || true; printf '<LPE_SHEET>'; credential_zip_member "$path" "$source"; } | credential_xml_text ;;
+    *) case "${path,,}" in
+         *.docx|*.xlsx|*.pptx|*.odt|*.ods) credential_zip_member "$path" "$source" | credential_xml_text ;;
+         *) credential_zip_member "$path" "$source" | credential_decode_stream ;;
+       esac ;;
+  esac
+}
+
+credential_native_sources() {
+  local path=$1 index size member count=0 total=0
+  case "${path,,}" in
+    *.pdf) LC_ALL=C grep -aq '/Encrypt' -- "$path" && return 65
+           if have pdftotext; then printf 'PDF text (pages 1-20)\n'; else printf 'PDF simple text (partial)\n'; fi ;;
+    *.gz) have gzip || return 65; printf 'gzip text\n' ;;
+    *.doc|*.xls|*.kdbx) return 65 ;;
+    *.zip|*.docx|*.xlsx|*.pptx|*.odt|*.ods)
+      index=$(credential_zip_index "$path") || return 65
+      while IFS=$'\t' read -r size member; do
+        [[ $size =~ ^[0-9]+$ && $size -le 1048576 && $member != */ && $member != *'..'* && $member != /* && $member != -* ]] || continue
+        [[ ${member##*/} =~ (^|[._-])(example|sample|template|test|spec)([._-]|$) || ${member##*/} == lpe-scope* ]] && continue
+        case "${path,,}" in
+          *.zip) [[ ${member,,} =~ \.(txt|md|csv|ini|conf|cfg|config|cnf|env|json|yml|yaml|xml|properties|php|py|sh|ps1|bat|cmd|sql|eml|bak|old|save|backup|pem|key)$ || ${member##*/} == .env || ${member##*/} == .netrc || ${member##*/} == .pgpass ]] || continue ;;
+          *) [[ $member =~ ^(word/(document|header[0-9]+|footer[0-9]+)\.xml|ppt/slides/slide[0-9]+\.xml|xl/worksheets/sheet[0-9]+\.xml|content\.xml)$ ]] || continue ;;
+        esac
+        count=$((count + 1)); total=$((total + size)); ((count <= 24 && total <= 4194304)) || break
+        printf '%s\n' "$member"
+      done <<<"$index"
+      ;;
+    *) printf 'text\n' ;;
+  esac
+}
+
 credential_fallback_scan() {
-  local path name size line reason checked=0 matched=0 had=0 count=0
+  local path name size source sources records line reason checked=0 matched=0 had bad unavailable=0 bounded=0 start=$SECONDS budget=20 limit=600 bytes=0 maxbytes=33554432 depth=6
+  declare -A seen=()
+  [[ $MODE == full ]] && { budget=60; limit=2000; maxbytes=134217728; depth=9; }
   while IFS= read -r -d '' path; do
-    [[ $path != *$'\t'* && $path != *$'\n'* ]] || continue
-    name=${path##*/}
-    [[ $name == lpe-scope* || $name =~ (^|[._-])(example|sample|template|test|spec)([._-]|$) ]] && continue
+    if ((SECONDS - start >= budget || checked >= limit || bytes >= maxbytes)); then bounded=1; break; fi
+    [[ $path != *$'\t'* && $path != *$'\n'* && $path != *$'\r'* && ! -L $path && -z ${seen[$path]+x} ]] || continue
+    seen[$path]=1; name=${path##*/}
+    [[ ${name,,} == lpe-scope* || ${name,,} =~ (^|[._-])(example|sample|template|test|spec)([._-]|$) ]] && continue
     case "${name,,}" in
-      *.pdf|*.docx|*.xlsx|*.pptx|*.odt|*.ods|*.zip|*.gz|*.doc|*.xls|*.kdbx)
-        if [[ ${name,,} =~ credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault|\.kdbx$ ]]; then
-          printf 'MANUAL\t%s\tfile\t0\tDocument reader unavailable without Python; content unconfirmed\n' "$path"
-        fi
-        continue ;;
-      *history|.env*|.netrc|.pgpass|.my.cnf|.git-credentials|credentials|id_rsa|id_ed25519|*.txt|*.md|*.csv|*.ini|*.conf|*.cfg|*.config|*.cnf|*.json|*.yaml|*.yml|*.xml|*.properties|*.php|*.py|*.sh|*.ps1|*.bat|*.cmd|*.sql|*.eml|*.mbox|*.bak|*.old|*.save|*.backup|*.pem|*.key) ;;
-      *) continue ;;
+      *history|.env*|.netrc|.pgpass|.my.cnf|.git-credentials|credentials|id_rsa|id_ed25519|id_ecdsa|*.txt|*.md|*.csv|*.ini|*.conf|*.cfg|*.config|*.cnf|*.env|*.json|*.yaml|*.yml|*.xml|*.properties|*.toml|*.php|*.py|*.pl|*.rb|*.sh|*.bash|*.zsh|*.ps1|*.bat|*.cmd|*.vbs|*.sql|*.eml|*.mbox|*.bak|*.old|*.save|*.backup|*.orig|*.pem|*.key|*.pdf|*.docx|*.xlsx|*.pptx|*.odt|*.ods|*.zip|*.gz|*.doc|*.xls|*.kdbx) ;;
+      *) [[ ${name,,} =~ credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault ]] || continue ;;
     esac
-    checked=$((checked + 1)); had=0
-    while IFS=$'\t' read -r line reason; do
-      [[ $line =~ ^[0-9]+$ ]] || continue
-      printf 'MATCH\t%s\ttext\t%s\t%s\n' "$path" "$line" "$reason"
-      had=1
-    done < <(credential_fallback_matches "$path")
-    matched=$((matched + had))
-    ((checked >= 300)) && break
-  done < <(run_limited_quiet find "$@" -xdev -maxdepth 6 \( -name .git -o -name .cache -o -name node_modules -o -name vendor -o -name .venv -o -name venv \) -prune -o -type f -readable -size -1024k -print0 || true)
-  printf 'STATS\tchecked=%s; matched=%s; fallback=text-only; bounded=unknown; Python unavailable\n' "$checked" "$matched"
+    size=$(stat -Lc %s -- "$path" 2>/dev/null) || continue
+    ((size > 0)) || continue
+    if ((size > 8388608)); then bounded=$((bounded + 1)); continue; fi
+    checked=$((checked + 1)); bytes=$((bytes + (size < 1048576 ? size : 1048576))); had=0; bad=0
+    sources=$(credential_native_sources "$path") || { sources=''; bad=1; }
+    [[ -n $sources ]] || bad=1
+    while IFS= read -r source; do
+      [[ -n $source ]] || continue
+      if ((SECONDS - start >= budget)); then bounded=1; break; fi
+      local match_name=${source##*/}
+      [[ $source == text ]] && match_name=$name
+      records=$(credential_native_part "$path" "$source" | credential_match_stream "$match_name") || bad=1
+      # A partial PDF reader cannot establish that an unmatched document is clean.
+      [[ $source == 'PDF simple text (partial)' && -z $records ]] && bad=1
+      while IFS=$'\t' read -r line reason; do
+        [[ $line =~ ^[0-9]+$ && $had -lt 3 ]] || continue
+        printf 'MATCH\t%s\t%s\t%s\t%s\n' "$path" "$source" "$line" "$reason"
+        had=$((had + 1))
+      done <<<"$records"
+      ((had >= 3)) && break
+    done <<<"$sources"
+    if ((had)); then matched=$((matched + 1)); fi
+    if ((bad)); then
+      unavailable=$((unavailable + 1))
+      if ((had == 0)) && [[ ${name,,} =~ credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault|\.kdbx$ ]]; then
+        printf 'MANUAL\t%s\tfile\t0\tNative reader incomplete, unavailable or unsupported format; content unconfirmed\n' "$path"
+      fi
+    fi
+  done < <(run_limited_quiet find "$@" -xdev -maxdepth "$depth" \( -name .git -o -name .cache -o -name .npm -o -name node_modules -o -name vendor -o -name .venv -o -name venv -o -name __pycache__ -o -name site-packages -o -name dist -o -name build \) -prune -o -type f -readable -print0 || true)
+  printf 'STATS\tchecked=%s; matched=%s; unavailable=%s; bounded=%s; reader=native; bytes=%s\n' "$checked" "$matched" "$unavailable" "$bounded" "$bytes"
 }
 
 credential_python_scan() {
@@ -1074,6 +1452,121 @@ def zip_parts(path, office):
             raise ValueError('archive members could not be read')
         stats['unsupported'] += failed
 
+def pdf_text_tokens(data, stop):
+    # Only text-showing operators in unencrypted content streams; no font/CMap interpreter.
+    data = data.decode('latin1')
+    i, active, array = 0, False, False
+    pending, output = [], []
+    delimiters = ' \t\r\n\f\x00()<>[]{}/%'
+    def decoded(value):
+        raw = value.encode('latin1')
+        if raw.startswith((b'\xfe\xff', b'\xff\xfe')):
+            return raw.decode('utf-16', 'replace')
+        return '' if b'\x00' in raw else raw.decode('latin1')
+    while i < len(data):
+        if i % 4096 == 0 and time.monotonic() > stop:
+            raise ValueError('PDF time limit')
+        c = data[i]
+        if c in ' \t\r\n\f\x00':
+            i += 1
+            continue
+        if c == '%':
+            end = data.find('\n', i)
+            i = len(data) if end < 0 else end + 1
+            continue
+        if c == '/':
+            i += 1
+            while i < len(data) and data[i] not in delimiters: i += 1
+            continue
+        if c == '(':
+            i += 1
+            depth, value = 1, []
+            while i < len(data) and depth:
+                c = data[i]; i += 1
+                if c == '\\' and i < len(data):
+                    c = data[i]; i += 1
+                    if c in '01234567':
+                        octal = c
+                        while len(octal) < 3 and i < len(data) and data[i] in '01234567':
+                            octal += data[i]; i += 1
+                        c = chr(int(octal, 8) & 255)
+                    elif c in '\r\n':
+                        if c == '\r' and i < len(data) and data[i] == '\n': i += 1
+                        continue
+                    else: c = {'n':'\n','r':'\r','t':'\t','b':'\b','f':'\f'}.get(c,c)
+                    value.append(c)
+                elif c == '(':
+                    depth += 1; value.append(c)
+                elif c == ')':
+                    depth -= 1
+                    if depth: value.append(c)
+                else: value.append(c)
+            if active and depth == 0: pending.append(decoded(''.join(value)))
+            continue
+        if c == '<' and data[i:i+2] != '<<':
+            end = data.find('>', i+1)
+            if end < 0: break
+            value = re.sub(r'\s+', '', data[i+1:end])
+            if active and re.fullmatch('[0-9a-fA-F]*', value):
+                if len(value) % 2: value += '0'
+                pending.append(decoded(bytes.fromhex(value).decode('latin1')))
+            i = end+1
+            continue
+        if c in '[]':
+            array = c == '['; i += 1; continue
+        if c in delimiters:
+            i += 1; continue
+        start = i
+        while i < len(data) and data[i] not in delimiters: i += 1
+        word = data[start:i]
+        if word == 'BT': active = True; pending = []
+        elif word == 'ET':
+            if active: output.append('\n')
+            active = False; pending = []
+        elif active:
+            if word in ('Tj', 'TJ', "'", '"'):
+                if word in ("'", '"'): output.append('\n')
+                output.extend(pending); pending = []
+            elif word in ('Td', 'TD', 'Tm', 'T*'):
+                output.append('\n'); pending = []
+            elif array and re.fullmatch(r'-[\d.]+', word):
+                try:
+                    if float(word) <= -120: pending.append(' ')
+                except ValueError: pass
+    return ''.join(output)
+
+def read_simple_pdf(path):
+    import zlib
+    stop = min(deadline, time.monotonic()+4)
+    with open(path, 'rb') as stream: pdf = stream.read(archive_limit+1)
+    if len(pdf) > archive_limit or not pdf.startswith(b'%PDF-') or re.search(rb'/Encrypt\b', pdf):
+        raise ValueError('Unsupported or protected PDF')
+    output, total = [], 0
+    for count, match in enumerate(re.finditer(rb'(?:\r?\n|\r)stream(?:\r\n|\n|\r)(.*?)endstream', pdf, re.S),1):
+        if count > 32 or time.monotonic() > stop:
+            stats['bounded'] += 1; break
+        head = pdf[pdf.rfind(b'obj',0,match.start())+3:match.start()]
+        if re.search(rb'/Subtype\s*/Image\b', head): continue
+        data = match.group(1)
+        length = re.search(rb'/Length\s+(\d+)(?!\d)(?!\s+\d+\s+R)',head)
+        if length: data = data[:int(length.group(1))]
+        if re.search(rb'/Filter\b',head):
+            if not re.search(rb'/Filter\s*(?:/FlateDecode\b|\[\s*/FlateDecode\s*\])',head): continue
+            if re.search(rb'/Predictor\s+(?!1\b)\d+',head): continue
+            try:
+                inflater = zlib.decompressobj()
+                data = inflater.decompress(data,text_limit+1)
+                if len(data)>text_limit or not inflater.eof:
+                    stats['bounded'] += 1; continue
+            except zlib.error: continue
+        if len(data)>text_limit:
+            stats['bounded'] += 1; continue
+        total += len(data)
+        if total>4*text_limit:
+            stats['bounded'] += 1; break
+        output.append(pdf_text_tokens(data,stop))
+    return '\n'.join(output)[:text_limit]
+
 def read_parts(path):
     ext = os.path.splitext(path)[1].lower()
     if ext in ('.docx', '.xlsx', '.pptx', '.odt', '.ods', '.zip'):
@@ -1086,9 +1579,13 @@ def read_parts(path):
         yield 'gzip text', decode(data[:text_limit])
     elif ext == '.pdf':
         import shutil
+        with open(path,'rb') as pdf_file:
+            if re.search(rb'/Encrypt\b',pdf_file.read(archive_limit+1)):
+                raise ValueError('Protected PDF; content unconfirmed')
         converter = shutil.which('pdftotext')
         if not converter:
-            raise ValueError('PDF reader unavailable')
+            yield 'PDF simple text (partial)', read_simple_pdf(path)
+            return
         # - limits output to stdout; no extracted files or passwords are supplied.
         with subprocess.Popen([converter, '-f', '1', '-l', '20', '-layout', '-nopgbrk', path, '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             def stop_reader():
@@ -1149,6 +1646,8 @@ def inspect(path):
                     break
             if found >= 3:
                 break
+            if source == 'PDF simple text (partial)' and not found:
+                raise ValueError('Partial PDF text; content unconfirmed')
         if found:
             stats['matched'] += 1
     except PermissionError:
@@ -1167,6 +1666,21 @@ def eligible(name):
 def priority(entry):
     name = entry.name.lower()
     return (0 if name in special or name.endswith('history') or name.startswith('.env') else 1 if theme.search(name) else 2, name)
+
+if mode == 'inspect':
+    path, wanted, at = roots
+    at = int(at)
+    try:
+        parts = [(wanted,read_simple_pdf(path))] if wanted == 'PDF simple text (partial)' else read_parts(path)
+        for source, text in parts:
+            if source == wanted:
+                for row in text.splitlines()[max(0,at-3):at+4]:
+                    print(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '?',row[:16384]))
+                sys.exit(0)
+        raise ValueError('requested member unavailable')
+    except Exception:
+        print('Requested member could not be read with the available reader.',file=sys.stderr)
+        sys.exit(1)
 
 for root in roots:
     if time.monotonic() > deadline or stats['checked'] >= file_limit or stats['bytes'] >= byte_limit:
@@ -1241,7 +1755,7 @@ collect_credentials_from_roots() {
     esac
   done < <(if have python3; then credential_python_scan "$@"; else credential_fallback_scan "$@"; fi)
   [[ -n $summary ]] || summary='Reader did not complete; coverage unavailable.'
-  add_section 'Credential hunt coverage (values withheld)' "$summary; manual_documents=$manual"$'\n'"Roots: $*"$'\n''Text/Office/ZIP/gzip checks are on by default; Office/archive readers need Python 3, PDF also needs pdftotext. No extraction, nested archives, OCR or protected-store decoding.'
+  add_section 'Credential hunt coverage (values withheld)' "$summary; manual_documents=$manual"$'\n'"Roots: $*"$'\n''No-install readers: Python standard library when available; otherwise awk/od, existing unzip/gzip and optional Perl Inflate. PDF uses pdftotext or partial simple-text reading. No extraction, nested archives, OCR or protected-store decoding.'
   printf '%sCredential hunt: %s; manual_documents=%d%s\n' "$C_GRAY" "$summary" "$manual" "$C_RESET"
 }
 
@@ -1466,6 +1980,13 @@ demo_data() {
     "$(credential_check_commands '/opt/demo docs/onboarding.docx' word/document.xml 12)"
   add_finding LOW context 'Ordinary inventory noise' 'Normal information' 'No action needed.' 'id'
 }
+
+if [[ -n $INSPECT_FILE ]]; then
+  credential_inspect_file
+  inspect_status=$?
+  rm -f -- "$RUN_LOG"
+  exit "$inspect_status"
+fi
 
 banner
 if ((DEMO)); then

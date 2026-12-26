@@ -8,6 +8,7 @@ $script:Findings = [Collections.Generic.List[object]]::new()
 $script:Sections = [Collections.Generic.List[object]]::new()
 $script:FindingKeys=@{}; $script:FindingGroups=@{}; $script:SuppressedFindings=0
 $script:CredentialStats=@{ Checked=0; Matched=0; Unsupported=0; Bounded=0; Bytes=0L; Manual=0 }
+$script:SelfPath=$scriptPath
 $Mode='Quick'; $MaxItems=80; $Details=$false; $Quiet=$true; $Color='Never'; $NoColor=$true
 $cases = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'credential-cases.json') -Raw | ConvertFrom-Json
 foreach ($case in $cases) {
@@ -29,7 +30,25 @@ function Write-TestZip {
         }
     } finally { $zip.Dispose() }
 }
+$readerTestPath = $env:PATH
 try {
+    # Ensure content readers and emitted commands cannot discover Python/pdftotext.
+    $env:PATH = ''
+    $pdfCases = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'pdf-cases.json') -Raw | ConvertFrom-Json
+    foreach ($case in $pdfCases) {
+        $path = Join-Path $testRoot $case.name
+        [IO.File]::WriteAllBytes($path,[Convert]::FromBase64String($case.base64))
+        $text = ''
+        try { $text = Read-CredentialSimplePdf $path } catch { if ($case.hit) { throw } }
+        $hits = @(Get-CredentialMatches $text $case.name)
+        if (($hits.Count -gt 0) -ne $case.hit) { throw "Native PDF regression: $($case.name)" }
+        if ($case.hit -and -not $text.Contains($case.contains)) { throw "PDF token decoding regression: $($case.name)" }
+        if ($case.hit) {
+            $command = @(Get-CredentialCheckCommands $path 'PDF simple text (partial)' $hits[0].Line)[0]
+            $excerpt = & ([scriptblock]::Create($command)) | Out-String
+            if (-not $excerpt.Contains($case.contains) -or $excerpt -match 'LPE-SCOPE WINDOWS|Completed in') { throw 'PDF confirmation command did not select a scan-free excerpt.' }
+        }
+    }
     Write-TestZip (Join-Path $testRoot 'onboarding.docx') @{ 'word/document.xml'='<w:document xmlns:w="urn:test"><w:body><w:p><w:r><w:t>Temporary pass</w:t></w:r><w:r><w:t>word: LabOnly_Doc42!</w:t></w:r></w:p></w:body></w:document>' }
     Write-TestZip (Join-Path $testRoot 'accounts.xlsx') @{
         'xl/sharedStrings.xml'='<sst xmlns="urn:test"><si><t>username</t></si><si><t>password</t></si><si><t>svc</t></si><si><t>LabOnly_Sheet42!</t></si></sst>'
@@ -64,11 +83,16 @@ try {
         foreach ($command in $finding.Commands) {
             [void][Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$errors)
             if ($errors.Count) { throw "Invalid confirmation command: $command" }
+            if ($finding.Title -like 'Credential content:*') {
+                $excerpt = & ([scriptblock]::Create($command)) | Out-String
+                if ($excerpt -notmatch 'LabOnly_' -or $excerpt -match 'LPE-SCOPE WINDOWS|Completed in') { throw 'Confirmation command did not display the indicated content without a scan.' }
+            }
         }
     }
     Write-Host 'Windows default credential content, noise exclusions, Office/archives, limits and value withholding: PASS' -ForegroundColor Green
 }
 finally {
+    $env:PATH = $readerTestPath
     $resolved=[IO.Path]::GetFullPath($testRoot)
     $base=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
     if (-not $resolved.StartsWith($base,[StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Leaf $resolved) -notlike 'lpe-scope-credential-*') { throw 'Unsafe test cleanup path.' }

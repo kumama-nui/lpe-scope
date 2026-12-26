@@ -40,13 +40,18 @@ param(
     [switch]$AllFindings,
     [switch]$Quiet,
     [switch]$Demo,
+    [string]$InspectFile,
+    [string]$Member = 'text',
+    [ValidateRange(1, 20000)]
+    [int]$Line = 1,
     [switch]$Version
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:ToolVersion = '1.3.0'
+$script:ToolVersion = '1.4.0'
+$script:SelfPath = $PSCommandPath
 if (-not $PSBoundParameters.ContainsKey('Color') -and $env:NO_COLOR) { $Color = 'Never' }
 if ($Version) {
     Write-Output "LPE-Scope Windows $($script:ToolVersion)"
@@ -833,10 +838,151 @@ function ConvertFrom-CredentialXml {
     finally { $reader.Dispose() }
 }
 
+function Read-CredentialSimplePdf {
+    param([string]$Path)
+    if (-not ('LpeScopePdf14' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Diagnostics;
+public static class LpeScopePdf14 {
+    const int Limit = 1048576;
+    static readonly Encoding Bytes = Encoding.GetEncoding(28591);
+    static Match Match(string s, string p) { return Regex.Match(s, p, RegexOptions.Singleline, TimeSpan.FromSeconds(4)); }
+    static bool Has(string s, string p) { return Match(s,p).Success; }
+    static bool Delimiter(char c) { return " \t\r\n\f\0()<>[]{}/%".IndexOf(c)>=0; }
+    static string Decode(string value) {
+        byte[] b=Bytes.GetBytes(value);
+        if(b.Length>=2 && b[0]==254 && b[1]==255) return Encoding.BigEndianUnicode.GetString(b,2,b.Length-2);
+        if(b.Length>=2 && b[0]==255 && b[1]==254) return Encoding.Unicode.GetString(b,2,b.Length-2);
+        return value.IndexOf('\0')>=0 ? "" : value;
+    }
+    static string Text(string s, Stopwatch watch) {
+        int i=0; bool active=false, array=false;
+        StringBuilder pending=new StringBuilder(), output=new StringBuilder();
+        while(i<s.Length && output.Length<Limit) {
+            if(watch.ElapsedMilliseconds>4000) throw new InvalidDataException("PDF time limit.");
+            char c=s[i];
+            if(char.IsWhiteSpace(c) || c=='\0') { i++; continue; }
+            if(c=='%') { int e=s.IndexOf('\n',i); i=e<0?s.Length:e+1; continue; }
+            if(c=='/') { i++; while(i<s.Length && !Delimiter(s[i]))i++; continue; }
+            if(c=='(') {
+                i++; int depth=1; StringBuilder v=new StringBuilder();
+                while(i<s.Length && depth>0) {
+                    c=s[i++];
+                    if(c=='\\' && i<s.Length) {
+                        c=s[i++];
+                        if(c>='0' && c<='7') {
+                            int n=c-'0', count=1;
+                            while(count<3 && i<s.Length && s[i]>='0' && s[i]<='7') { n=n*8+s[i++]-'0'; count++; }
+                            c=(char)(n&255);
+                        }
+                        else if(c=='\r' || c=='\n') { if(c=='\r' && i<s.Length && s[i]=='\n')i++; continue; }
+                        else { switch(c) { case 'n':c='\n';break; case 'r':c='\r';break; case 't':c='\t';break; case 'b':c='\b';break; case 'f':c='\f';break; } }
+                        v.Append(c);
+                    }
+                    else if(c=='(') { depth++; v.Append(c); }
+                    else if(c==')') { depth--; if(depth>0)v.Append(c); }
+                    else v.Append(c);
+                }
+                if(active && depth==0)pending.Append(Decode(v.ToString()));
+                continue;
+            }
+            if(c=='<' && (i+1>=s.Length || s[i+1]!='<')) {
+                int e=s.IndexOf('>',i+1); if(e<0)break;
+                string h=Regex.Replace(s.Substring(i+1,e-i-1),@"\s+","");
+                if(active && Has(h,@"\A[0-9a-fA-F]*\z")) {
+                    if(h.Length%2!=0)h+="0";
+                    byte[] b=new byte[h.Length/2];
+                    for(int j=0;j<b.Length;j++)b[j]=Convert.ToByte(h.Substring(j*2,2),16);
+                    pending.Append(Decode(Bytes.GetString(b)));
+                }
+                i=e+1; continue;
+            }
+            if(c=='[' || c==']') { array=c=='['; i++; continue; }
+            if(Delimiter(c)) { i++; continue; }
+            int start=i; while(i<s.Length && !Delimiter(s[i]))i++;
+            string word=s.Substring(start,i-start);
+            if(word=="BT") { active=true; pending.Length=0; }
+            else if(word=="ET") { if(active)output.Append('\n'); active=false; pending.Length=0; }
+            else if(active) {
+                if(word=="Tj" || word=="TJ" || word=="'" || word=="\"") {
+                    if(word=="'" || word=="\"")output.Append('\n');
+                    output.Append(pending); pending.Length=0;
+                }
+                else if(word=="Td" || word=="TD" || word=="Tm" || word=="T*") { output.Append('\n'); pending.Length=0; }
+                else if(array) {
+                    double n;
+                    if(double.TryParse(word,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out n) && n<=-120)pending.Append(' ');
+                }
+            }
+        }
+        return output.ToString();
+    }
+    public static string Read(string path) {
+        Stopwatch watch=Stopwatch.StartNew();
+        byte[] file;
+        using(FileStream f=File.OpenRead(path)) {
+            if(f.Length>8L*Limit)throw new InvalidDataException("PDF file limit.");
+            file=new byte[(int)f.Length]; int done=0,n;
+            while(done<file.Length && (n=f.Read(file,done,file.Length-done))>0)done+=n;
+        }
+        string pdf=Bytes.GetString(file);
+        if(!pdf.StartsWith("%PDF-",StringComparison.Ordinal) || Has(pdf,@"/Encrypt\b"))throw new InvalidDataException("Unsupported or protected PDF.");
+        Regex streams=new Regex(@"(?:\r?\n|\r)stream(?:\r\n|\n|\r)(.*?)endstream",RegexOptions.Singleline,TimeSpan.FromSeconds(4));
+        StringBuilder output=new StringBuilder(); int count=0,total=0;
+        for(Match m=streams.Match(pdf);m.Success;m=m.NextMatch()) {
+            if(++count>32 || watch.ElapsedMilliseconds>4000)break;
+            int start=pdf.LastIndexOf("obj",m.Index,StringComparison.Ordinal)+3;
+            string head=pdf.Substring(start,m.Index-start);
+            if(Has(head,@"/Subtype\s*/Image\b"))continue;
+            byte[] data=Bytes.GetBytes(m.Groups[1].Value);
+            Match length=Match(head,@"/Length\s+(\d+)(?!\d)(?!\s+\d+\s+R)"); int size;
+            if(length.Success && int.TryParse(length.Groups[1].Value,out size) && size<data.Length)Array.Resize(ref data,size);
+            if(Has(head,@"/Filter\b")) {
+                if(!Has(head,@"/Filter\s*(?:/FlateDecode\b|\[\s*/FlateDecode\s*\])") || Has(head,@"/Predictor\s+(?!1\b)\d+"))continue;
+                if(data.Length<6 || (data[0]&15)!=8 || ((data[0]<<8)+data[1])%31!=0 || (data[1]&32)!=0)continue;
+                try {
+                    using(MemoryStream input=new MemoryStream(data,2,data.Length-6))
+                    using(DeflateStream z=new DeflateStream(input,CompressionMode.Decompress))
+                    using(MemoryStream plain=new MemoryStream()) {
+                        byte[] b=new byte[4096]; int n;
+                        while(plain.Length<=Limit && (n=z.Read(b,0,b.Length))>0) {
+                            if(watch.ElapsedMilliseconds>4000)throw new InvalidDataException("PDF time limit.");
+                            plain.Write(b,0,n);
+                        }
+                        data=plain.ToArray();
+                    }
+                } catch(InvalidDataException) { continue; }
+            }
+            if(data.Length>Limit)continue;
+            total+=data.Length; if(total>4*Limit)break;
+            output.Append(Text(Bytes.GetString(data),watch)); output.Append('\n');
+            if(output.Length>=Limit)break;
+        }
+        return output.ToString(0,Math.Min(output.Length,Limit));
+    }
+}
+'@
+    }
+    return [LpeScopePdf14]::Read($Path)
+}
+
 function Read-CredentialPdf {
     param([string]$Path)
+    $file = [IO.File]::OpenRead($Path)
+    try {
+        if ($file.Length -gt 8388608) { throw 'PDF file limit.' }
+        $reader = [IO.StreamReader]::new($file,[Text.Encoding]::GetEncoding(28591),$false)
+        try { if ($reader.ReadToEnd() -match '/Encrypt\b') { throw 'Protected PDF; content unconfirmed.' } }
+        finally { $reader.Dispose() }
+    }
+    finally { $file.Dispose() }
     $converter = Get-Command pdftotext.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $converter) { throw 'PDF reader unavailable.' }
+    if (-not $converter) { return [pscustomobject]@{ Source='PDF simple text (partial)'; Text=(Read-CredentialSimplePdf $Path) } }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $converter.Source
     $info.Arguments = '-f 1 -l 20 -layout -nopgbrk "' + $Path + '" -'
@@ -861,7 +1007,7 @@ function Read-CredentialPdf {
         if ($builder.Length -ge 1048576) { $script:CredentialStats.Bounded++; $limited = $true; if (-not $process.HasExited) { $process.Kill() } }
         if (-not $process.WaitForExit(1000)) { throw 'PDF reader did not exit.' }
         if ((-not $limited -and $process.ExitCode -ne 0) -or $builder.Length -eq 0) { throw 'PDF text unavailable.' }
-        return $builder.ToString()
+        return [pscustomobject]@{ Source='PDF text (pages 1-20)'; Text=$builder.ToString() }
     }
     finally {
         try { if (-not $process.HasExited) { $process.Kill() } } catch { }
@@ -944,7 +1090,7 @@ function Read-CredentialParts {
         }
         finally { $file.Dispose() }
     }
-    elseif ($extension -eq '.pdf') { [pscustomobject]@{ Source='PDF text (pages 1-20)'; Text=(Read-CredentialPdf $Path) } }
+    elseif ($extension -eq '.pdf') { Read-CredentialPdf $Path }
     elseif ($extension -in @('.doc','.xls','.kdbx')) { throw 'Opaque document or vault; manual review required.' }
     else { [pscustomobject]@{ Source='text'; Text=(Read-CredentialStream ([IO.File]::OpenRead($Path))) } }
 }
@@ -958,20 +1104,30 @@ function Test-CredentialFileName {
 function Get-CredentialCheckCommands {
     param([string]$Path, [string]$Source, [int]$Line)
     $literal = Quote-PowerShellLiteral $Path
-    $metadata = "Get-Item -LiteralPath $literal | Format-List FullName,Length,LastWriteTime"
-    if ($Source -eq 'text') { return @("Get-Content -LiteralPath $literal | Select-Object -Skip $([Math]::Max(0,$Line - 3)) -First 7") }
-    if ($Source -like 'PDF text*') { return @("pdftotext.exe -f 1 -l 20 -layout -nopgbrk $literal - | Select-Object -Skip $([Math]::Max(0,$Line - 3)) -First 7") }
-    if ($Source -eq 'gzip text') {
-        return @('Add-Type -AssemblyName System.IO.Compression', ('$f=[IO.File]::OpenRead(' + $literal + '); try { $r=[IO.StreamReader]::new([IO.Compression.GZipStream]::new($f,[IO.Compression.CompressionMode]::Decompress)); try { $i=0; while (-not $r.EndOfStream -and $i -lt ' + ($Line + 4) + ') { $i++; $line=$r.ReadLine(); if ($i -ge ' + [Math]::Max(1,$Line - 2) + ') { $line } } } finally { $r.Dispose() } } finally { $f.Dispose() }'))
-    }
-    if ($Source -ne 'file') {
-        $member = Quote-PowerShellLiteral $Source
-        if ($Source -like 'xl/worksheets/*') {
-            return @('Add-Type -AssemblyName System.IO.Compression.FileSystem', ('$z=[IO.Compression.ZipFile]::OpenRead(' + $literal + '); try { foreach ($name in @(' + $member + ',''xl/sharedStrings.xml'')) { $e=$z.GetEntry($name); if ($e) { $r=[IO.StreamReader]::new($e.Open()); try { $r.ReadToEnd() } finally { $r.Dispose() } } } } finally { $z.Dispose() }'))
+    if ($Source -eq 'file') { return @("Get-Item -LiteralPath $literal | Format-List FullName,Length,LastWriteTime") }
+    $self = Get-Variable -Name SelfPath -Scope Script -ErrorAction SilentlyContinue
+    $launcher = if ($self -and $self.Value) { $self.Value } else { '.\lpe-scope.ps1' }
+    return @('& ' + (Quote-PowerShellLiteral $launcher) + ' -InspectFile ' + $literal + ' -Member ' + (Quote-PowerShellLiteral $Source) + ' -Line ' + $Line)
+}
+
+function Show-CredentialExcerpt {
+    param([string]$Path, [string]$Source, [int]$AtLine)
+    if (-not (Test-SafeLocalPath $Path)) { throw 'Inspection requires a local path.' }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $item.Length -gt 8388608) { throw 'Inspection requires a regular file of at most 8 MiB.' }
+    $parts = if ($Source -eq 'PDF simple text (partial)') { @([pscustomobject]@{ Source=$Source; Text=(Read-CredentialSimplePdf $Path) }) } else { @(Read-CredentialParts $Path) }
+    foreach ($part in $parts) {
+        if ($part.Source -eq $Source) {
+            $rows = @($part.Text -split '\r?\n')
+            $start = [Math]::Max(0,$AtLine - 3)
+            for ($i=$start; $i -lt [Math]::Min($rows.Count,$AtLine + 4); $i++) {
+                $row = $rows[$i] -replace '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '?'
+                $row.Substring(0,[Math]::Min($row.Length,16384))
+            }
+            return
         }
-        return @('Add-Type -AssemblyName System.IO.Compression.FileSystem', ('$z=[IO.Compression.ZipFile]::OpenRead(' + $literal + '); try { $r=[IO.StreamReader]::new($z.GetEntry(' + $member + ').Open()); try { $r.ReadToEnd() } finally { $r.Dispose() } } finally { $z.Dispose() }'))
     }
-    return @($metadata)
+    throw 'Requested member could not be read with the available reader.'
 }
 
 function Invoke-CredentialFile {
@@ -997,6 +1153,7 @@ function Invoke-CredentialFile {
                 if ($hits -ge 3) { break }
             }
             if ($hits -ge 3) { break }
+            if ($part.Source -eq 'PDF simple text (partial)' -and $hits -eq 0) { throw 'Partial PDF text; content unconfirmed.' }
         }
         if ($hits) { $script:CredentialStats.Matched++ }
     }
@@ -1072,7 +1229,7 @@ function Invoke-CredentialHunt {
         catch { $script:CredentialStats.Unsupported++ }
     }
     $summary = 'Checked={0}; MatchedFiles={1}; Unavailable={2}; LimitsReached={3}; ManualDocuments={4}' -f $script:CredentialStats.Checked, $script:CredentialStats.Matched, $script:CredentialStats.Unsupported, $script:CredentialStats.Bounded, $script:CredentialStats.Manual
-    Add-Section -Title 'Credential hunt coverage (values withheld)' -Lines @($summary, "Roots=$($Roots -join '; ')", 'Text/Office/ZIP/gzip content checks are on by default. PDF text needs pdftotext.exe. No archive extraction, recursive archives, OCR or protected-store decoding.')
+    Add-Section -Title 'Credential hunt coverage (values withheld)' -Lines @($summary, "Roots=$($Roots -join '; ')", 'Built-in .NET readers for text/Office/ZIP/gzip; PDF uses pdftotext.exe when available, otherwise partial simple-text reading. No installs, archive extraction, recursive archives, OCR or protected-store decoding.')
     Write-Ui -Text "Credential hunt: $summary" -Level Muted
 }
 
@@ -1343,6 +1500,12 @@ function Show-Summary {
     if ($shown -lt $Report.Summary.Total) { Write-Ui -Text "Showing $shown/$($Report.Summary.Total). Use -AllFindings or HTML/JSON for all candidates." -Level Medium }
     if (@($Report.Errors).Count -gt 0) { Write-Ui -Text "$(@($Report.Errors).Count) collection errors; see the report for coverage gaps." -Level Medium }
     if ($Report.Summary.Total -eq 0) { Write-Ui -Text 'No high-signal candidates found. Continue manual enumeration.' -Level Low }
+}
+
+if ($InspectFile) {
+    $script:CredentialStats = @{ Checked=0; Matched=0; Unsupported=0; Bounded=0; Bytes=0L; Manual=0 }
+    Show-CredentialExcerpt $InspectFile $Member $Line
+    return
 }
 
 Write-Ui -Text '+--------------------------------------------------------------------+' -Level Header

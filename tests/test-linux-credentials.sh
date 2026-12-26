@@ -76,9 +76,27 @@ collect_credentials_from_roots "$test_dir/documents" >"$test_dir/console"
 printf '%s\n' "${FIND_EVIDENCE[@]}" "${FIND_COMMANDS[@]}" >"$test_dir/findings"
 ! grep -q 'LabOnly_' "$test_dir/findings"
 for commands in "${FIND_COMMANDS[@]}"; do bash -n <<<"$commands"; done
-credential_fallback_scan "$test_dir/positive/0" "$test_dir/negative" >"$test_dir/fallback"
+credential_fallback_scan "$test_dir/positive" "$test_dir/negative" >"$test_dir/fallback"
 grep -q 'MATCH.*app.ini' "$test_dir/fallback"
 ! grep -q 'LabOnly_' "$test_dir/fallback"
 ! grep -q 'MATCH.*negative/' "$test_dir/fallback"
+python3 - "$repo/tests/credential-cases.json" "$test_dir" <<'PY'
+import json,os,sys
+cases=json.load(open(sys.argv[1])); root=sys.argv[2]; native=open(root+'/fallback').read()
+for i,case in enumerate(cases):
+    if case['hit']:
+        assert 'MATCH\t'+os.path.join(root,'positive',str(i),case['name'])+'\t' in native, 'Native reader missed '+case['name']
+PY
+have() { [[ $1 != python3 && $1 != pdftotext ]] && command -v "$1" >/dev/null 2>&1; }
+credential_fallback_scan "$test_dir/documents" >"$test_dir/native-documents"
+python3 - "$test_dir" <<'PY'
+import os,sys
+root=sys.argv[1]; docs=open(root+'/native-documents').read()
+for name in ['onboarding.docx','accounts.xlsx','config-backup.zip','config.bak.gz','utf16.config','onboarding.pdf']:
+    assert 'MATCH\t'+os.path.join(root,'documents',name)+'\t' in docs, 'Native document reader missed '+name+'\n'+docs
+assert 'ordinary.docx' not in docs and 'do-not-extract' not in docs
+assert 'LabOnly_' not in docs
+assert 'MANUAL\t'+os.path.join(root,'documents','onboarding-xxe.docx') in docs
+PY
 [[ ! -e NEVER_EXECUTED ]]
 printf 'Linux default credential content, noise exclusions, documents, archives, limits and value withholding: PASS\n'

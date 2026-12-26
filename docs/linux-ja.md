@@ -1,4 +1,4 @@
-# LPE-Scope Linux v1.3
+# LPE-Scope Linux v1.4
 
 OSCP形式のLinux LPE調査を、**優先度 → 根拠 → 次の確認コマンド**の順で表示します。標準画面は上位10件だけ。詳細な列挙結果はレポートに残ります。
 
@@ -79,7 +79,7 @@ container、NFS、ディスク・mount一覧、package一括一覧、network rou
 
 Bash 4以降とGNU系userlandを想定しています。一部コマンドが未導入、権限不足、制限時間超過の場合は収集範囲が狭くなります。`namei` / `getfacl` 等の提案コマンドも対象に存在しなければ手動で代替してください。
 
-内容検索の拡張とOffice/ZIP/gzip読取りにはPython 3を使用し、カレントdirectoryのmoduleを読み込まないisolated modeで起動します。Pythonなしでも基本的な平文設定の検索は動きます。PDFは追加で`pdftotext`が必要です。未導入の場合も自動インストールはせず、認証情報に関係しそうな文書を手動確認候補へまとめます。`--full`は探索量の上限を増やすもので、探索を有効化するためには不要です。
+Python 3があればisolated modeで標準libraryを使います。なければawk/odで設定・履歴・接続文字列・UTF-16を確認し、既存のunzip/gzipでOffice・ZIP・gzipも読みます。PDFはpdftotextを優先し、なければ簡易readerへ自動で切り替えます。圧縮PDFのnative処理には既存PerlのInflate moduleを使い、それもなければ非圧縮streamを対象にします。追加インストールは行いません。確認コマンドは同じスクリプトで該当箇所だけを表示します。`--full`は探索量の上限を増やすもので、探索を有効化するためには不要です。詳細は[credential探索の範囲と制限](credentials-ja.md)を参照してください。
 
 ```bash
 bash lpe-scope.sh --demo --html demo.html

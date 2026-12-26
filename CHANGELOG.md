@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+
+- Keep no-argument, colored, compact credential hunting useful without Python or pdftotext; install and download nothing.
+- Expand Linux's native reader to configuration/history patterns, connection URIs, credential tables, BOM UTF-16, Office/ZIP via existing unzip and gzip via existing gzip. Match the shared positive/negative credential fixtures.
+- Add bounded simple PDF text readers: Python's standard library or optional existing Perl Inflate on Linux, built-in .NET on Windows, and uncompressed-stream awk support when neither Python nor Perl is available. Label extraction as partial and skip encrypted documents.
+- Generate self-contained inspection commands that reuse the available reader and show a bounded excerpt without starting a scan. Keep credential values out of findings and reports.
+- Add original PDF fixtures, missing-tool PATH tests, UTF-16 archive tests and executable confirmation-command checks; preserve Windows PowerShell 5.1 support.
+
 ## 1.3.0
 
 - Enable bounded credential content hunting by default on Linux and Windows; Full mode only raises scan budgets.

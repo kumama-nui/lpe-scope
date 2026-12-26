@@ -1,4 +1,4 @@
-# クレデンシャル探索 — v1.3
+# クレデンシャル探索 — v1.4
 
 Linux・Windowsとも、**引数なしで設定・履歴・文書・バックアップの内容検索が有効**です。`--full` / `-Mode Full`は探索量の上限を増やす場合だけ使います。
 
@@ -11,7 +11,7 @@ Linux・Windowsとも、**引数なしで設定・履歴・文書・バックア
   Path=C:\Lab Backups\settings.config.bak
   Location=text:42; Match=literal credential assignment; Value=<redacted>
   Next commands (PowerShell):
-    Get-Content -LiteralPath 'C:\Lab Backups\settings.config.bak' | Select-Object -Skip 39 -First 7
+    & 'C:\Tools\lpe-scope.ps1' -InspectFile 'C:\Lab Backups\settings.config.bak' -Member 'text' -Line 42
 ```
 
 ## 検出する記載
@@ -28,14 +28,18 @@ Linux・Windowsとも、**引数なしで設定・履歴・文書・バックア
 
 | 形式 | Linux | Windows |
 |---|---|---|
-| config、script、history、txt/md/csv、平文eml/mbox、bak/old/save/backup | Python 3で内容確認。なしの場合はawkによる基本的な平文設定・鍵ヘッダー確認 | .NETで内容確認。UTF-8とBOM付きUTF-16を扱う |
-| DOCX / XLSX / PPTX / ODT / ODS | Python 3標準libraryでZIP/XMLの本文を読む | .NETでZIP/XMLの本文を読む。Office本体・Pythonは不要 |
-| ZIP backup | 対象拡張子の小さいmemberを読む | 同左 |
-| gzipで圧縮された平文backup | 圧縮解除しながら上限まで読む | 同左 |
-| PDF | Python 3と`pdftotext`があれば先頭20ページのtextを読む | `pdftotext.exe`があれば先頭20ページのtextを読む |
+| config、script、history、txt/md/csv、平文eml/mbox、bak/old/save/backup | Python 3、なければawk/od。設定・履歴の認証引数・接続文字列・CSV・BOM付きUTF-16も確認 | .NETで内容確認。UTF-8とBOM付きUTF-16を扱う |
+| DOCX / XLSX / PPTX / ODT / ODS | Python 3の標準library、なければ既存のInfo-ZIP `unzip`とawkで本文を読む | .NETでZIP/XMLの本文を読む。Office本体・Pythonは不要 |
+| ZIP backup | Python 3、なければ既存の`unzip`。対象拡張子の小さいmemberを読み、UTF-16も扱う | .NETで対象memberを読む |
+| gzipで圧縮された平文backup | Python 3、なければ既存の`gzip`。UTF-16も扱い、上限まで読む | .NETで上限まで読む |
+| PDF | `pdftotext`があれば先頭20ページ。なければPython標準library、またはawk＋既存Perlの`IO::Uncompress::Inflate`。Perlもなければ非圧縮streamのみ | `pdftotext.exe`があれば先頭20ページ。なければ.NETによる簡易読取り |
 | 旧DOC/XLS、KDBX等、未対応・読取り不能文書 | 内容未確認。認証情報に関係しそうな名前なら手動確認候補 | 同左 |
 
 readerは自動取得しません。スキャンPDFのOCR、メールのMIME添付／転送encodingの完全解析、TAR/7z/RAR、再帰archive、暗号化された保存領域の解読は含みません。Officeは本文XMLのtextを対象とし、埋込みobject・macro・任意の表レイアウトまでは解析しません。XLSXは共有文字列とsheetの行を組み合わせて確認します。
+
+簡易PDF readerは、text描画用のliteral/hex文字列、分割文字列、escape、単一Flate圧縮を対象にします。独自font/CMap、object stream、画像や複雑な配置は完全には読めません。`PDF simple text (partial)`と表示し、読めた範囲だけを根拠にします。暗号化PDFは読みません。未検出の場合も内容全体を確認済みとは扱わず、認証情報に関連する名前なら既存の手動確認グループへまとめます。
+
+確認コマンドは同じスクリプトの`--inspect-file` / `-InspectFile`を使用します。指定箇所の前2行・後4行までを表示し、LPEスキャンは開始しません。これらの引数は表示された確認コマンド専用で、通常のスキャンは引数なしのままです。スクリプトを移動した場合は確認コマンドのスクリプトパスも更新してください。
 
 ## 探索する場所
 
@@ -55,16 +59,16 @@ WindowsはUsers、ProgramData、IIS/XAMPP/WAMP等のapplication directory、scri
 
 ## 上限と未確認部分
 
-既定は600ファイル、累積入力予算32 MiB、深さ6、内容探索の時間予算20秒です。Fullでは2000ファイル、128 MiB、深さ9、60秒です。入力予算は各ファイルのサイズを最大1 MiBとして加算する目安で、archive展開後の総byte数とは異なります。directory数・1directoryの項目数にも上限があります。時間はファイル処理の境界等で確認するため、OSのI/O待ちを含む厳密な実行時間保証ではありません。
+既定は600ファイル、累積入力予算32 MiB、深さ6、内容探索の時間予算20秒です。Fullでは2000ファイル、128 MiB、深さ9、60秒です。入力予算は各ファイルのサイズを最大1 MiBとして加算する目安で、archive展開後の総byte数とは異なります。Python/.NET readerではdirectory数・1directoryの項目数も制限し、Linux native readerではfindの実行時間と深さを制限します。時間はファイル処理の境界等で確認するため、OSのI/O待ちを含む厳密な実行時間保証ではありません。
 
 1ファイル8 MiBまで、平文の検索範囲はLinuxで先頭1 MiB、Windowsで先頭約100万文字です。ZIP/Officeは対象memberを最大24件、1 member 1 MiB、合計4 MiBまで読みます。PDF converterは4秒と出力上限を設けます。gzipの中身を無制限に読み続けたり、ファイルを展開したりはしません。
 
-LinuxでPythonがないfallbackは、基本的な平文検索・最大300ファイル・深さ6に限定します。拡張形式の解析やUTF-16の内容確認等は使えません。
+PythonがないLinuxでも同じファイル数・入力・深さ・時間予算を使います。既存のunzip/gzip/Perlがない場合、そのutilityに依存する形式だけが未確認になります。PDFの簡易読取りは最大32 stream、1 stream 1 MiB、合計4 MiBを目安に制限し、完全なページ解析は行いません。native readerの最小構成ではUnicodeやXMLの表現に追加の制限があり、特にPDF内のUTF-16はASCII範囲が中心です。
 
 画面の`Credential hunt`行とレポートのcoverage欄に、確認数・検出数・reader不足や上限到達を記録します。Windows JSONでは`CredentialHunt`からも確認できます。候補0件でも、内容未確認部分や対象外形式が残ることがあります。
 
 ## 検証と参照
 
-テストは合成データだけを使います。共通matcherの正例・負例、実際に作ったOffice/ZIP/gzip、UTF-16、PDF読取り、壊れたmember、XML宣言、サイズ上限、引用符を含むパス、秘密値が出力されないことを確認します。Windows PowerShell 5.1と7で実行します。LinuxのPDFテストはconverterがある場合に実行します。
+テストは合成データだけを使います。共通matcherの正例・負例、Office/ZIP/gzip、UTF-16、PDF読取り、壊れたmember、XML宣言、サイズ上限、引用符を含むパス、秘密値が出力されないことを確認します。Windows PowerShell 5.1と7で実行します。LinuxはPATHからPython・pdftotext・Perl・iconvを外す組合せを試し、生成された確認コマンドも実行します。PDFの圧縮・分割文字列・escape・hex・暗号化／未対応／破損・展開サイズ上限は両OS共通の自作fixtureで検証します。
 
 OSCPの情報収集・ローカルの機密情報探索との対応は[OffSec Body of knowledge](https://help.offsec.com/hc/en-us/articles/38543335188756-OSCP-Body-of-knowledge)を参照してください。PDFのtext出力とページ制限は[pdftotextの仕様](https://manpages.debian.org/bookworm/poppler-utils/pdftotext.1.en.html)、ZIPの展開後サイズは[ZipArchiveEntry.Length](https://learn.microsoft.com/en-us/dotnet/api/system.io.compression.ziparchiveentry.length)を使用します。
