@@ -1,4 +1,4 @@
-# LPE-Scope Linux v1.2
+# LPE-Scope Linux v1.3
 
 OSCP形式のLinux LPE調査を、**優先度 → 根拠 → 次の確認コマンド**の順で表示します。標準画面は上位10件だけ。詳細な列挙結果はレポートに残ります。
 
@@ -10,6 +10,8 @@ bash lpe-scope.sh --full --html /tmp/lpe.html --report /tmp/lpe.txt
 ```
 
 引数なしで色・上位10件・次の確認コマンドを表示します。リバースシェルなど、TTYとして認識されない環境でも色は既定ONです。既存の `NO_COLOR` 環境変数を設定している場合は色を抑止します。
+
+**クレデンシャル探索も引数なしで有効です。** 設定・履歴・文書・バックアップの内容を上限付きで確認し、具体的な値の記載を検出したファイルだけを候補にします。場所・行／archive内のmember・検出理由・確認コマンドを表示し、秘密値は保存しません。[形式・探索先・制限の一覧](credentials-ja.md)
 
 - 赤・橙: 先に確認する候補
 - 黄: 実行ユーザーや発火条件など、追加確認が必要
@@ -32,7 +34,7 @@ bash lpe-scope.sh --full --html /tmp/lpe.html --report /tmp/lpe.txt
 --max-items N     根拠セクションの最大表示行数（既定80）
 --timeout SEC     収集コマンドの制限時間
 --quiet           詳細の画面表示を抑える
---reveal-secrets  収集文字列の伏字を解除する明示オプション
+--reveal-secrets  旧来のprocess文字列の伏字を解除（新しいfile探索の値は出力しない）
 ```
 
 `--top` は画面だけに適用され、レポートには全候補が残ります。HTMLには優先度フィルターとコマンドのCopyボタンがあり、長い根拠や通常情報は折り畳み表示です。
@@ -46,7 +48,7 @@ bash lpe-scope.sh --full --html /tmp/lpe.html --report /tmp/lpe.txt
 - ファイル本体と、親ディレクトリによる作成・置換の可能性。sticky bitも考慮
 - root jobの読み取り可能な短いスクリプトで、書込み可能な作業ディレクトリに対する未保護のwildcard
 - SUID・SGID・capability。標準のpasswd等、nosuid/noexec、inheritableのみのcapabilityを通常候補から除外
-- アプリケーション設定、history、認証補助ファイル、秘密鍵候補
+- 設定・history・認証補助ファイル・秘密鍵候補、文書、ZIP/gzipと平文バックアップの内容
 - rootプロセスが実行しているファイルの書き込み可否
 - 手動照合用のOS・kernel/buildとローカルlistener情報
 
@@ -76,6 +78,8 @@ container、NFS、ディスク・mount一覧、package一括一覧、network rou
 ## 依存と検証
 
 Bash 4以降とGNU系userlandを想定しています。一部コマンドが未導入、権限不足、制限時間超過の場合は収集範囲が狭くなります。`namei` / `getfacl` 等の提案コマンドも対象に存在しなければ手動で代替してください。
+
+内容検索の拡張とOffice/ZIP/gzip読取りにはPython 3を使用し、カレントdirectoryのmoduleを読み込まないisolated modeで起動します。Pythonなしでも基本的な平文設定の検索は動きます。PDFは追加で`pdftotext`が必要です。未導入の場合も自動インストールはせず、認証情報に関係しそうな文書を手動確認候補へまとめます。`--full`は探索量の上限を増やすもので、探索を有効化するためには不要です。
 
 ```bash
 bash lpe-scope.sh --demo --html demo.html

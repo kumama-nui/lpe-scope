@@ -46,7 +46,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:ToolVersion = '1.2.0'
+$script:ToolVersion = '1.3.0'
 if (-not $PSBoundParameters.ContainsKey('Color') -and $env:NO_COLOR) { $Color = 'Never' }
 if ($Version) {
     Write-Output "LPE-Scope Windows $($script:ToolVersion)"
@@ -75,6 +75,8 @@ $script:AclCache = @{}
 $script:CurrentSidSet = @{}
 $script:DenySidSet = @{}
 $script:IdentityNames = @()
+$script:CredentialConsumerRoots = @{}
+$script:CredentialStats = @{ Status='not-run' }
 $script:Stats = [ordered]@{
     ChecksRun          = 0
     NetworkRequests    = 0
@@ -546,6 +548,11 @@ function Add-ArtifactFindings {
     param([string]$Path, [string]$Category, [string]$Title, [string]$Context,
           [string[]]$Commands, [string]$GroupKey, [string]$Severity='HIGH')
     if (-not $Path -or -not (Test-SafeLocalPath $Path)) { return }
+    # Bound additional hunting to application locations actually referenced by a service/task.
+    if (Get-Variable -Scope Script -Name CredentialConsumerRoots -ErrorAction SilentlyContinue) {
+        $consumerRoot = Split-Path -Parent $Path
+        if ($consumerRoot.Length -gt 3 -and -not $consumerRoot.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase) -and $script:CredentialConsumerRoots.Count -lt 30) { $script:CredentialConsumerRoots[$consumerRoot] = $true }
+    }
     $exists = Test-Path -LiteralPath $Path -PathType Leaf
     if ($exists) {
         $signal = Get-AclSignal -Path $Path
@@ -717,6 +724,358 @@ function Collect-Policies {
     }
 }
 
+function Test-CredentialLiteral {
+    param([string]$Value)
+    $valueText = $Value.Trim().Trim('"', "'")
+    if (-not $valueText -or $valueText -match '^(?i:null|none|true|false|undefined|changeme|change_me|changeit|example|dummy|redacted|required|optional|disabled|enabled|string|this|that|the|not|must|should|never|please|not.set|your[_-].*|insert[_-].*|replace[_-].*|sample[_-].*|\*+|\?+|x{3,}|\.{3,}|!vault|!env)$') { return $false }
+    return $valueText -notmatch '^\$[A-Za-z_][\w]*$|\$\{|\$\(|%[A-Za-z_][\w]*%|\{\{|\}\}|^<|^\[|^\(|^@[({]|^/|(?i:process\.env|os\.environ|os\.getenv|getenv\(|getpass\(|Read-Host|ConvertTo-|^ENC\()'
+}
+
+function Get-CredentialMatches {
+    param([string]$Text, [string]$Name)
+    $key = '(?:[a-z0-9_.-]*(?:password|passwd|secret|token)|(?:[a-z0-9]+[_-])?(?:pass|pwd|api[_-]?key))'
+    $value = @'
+(?<value>"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\s;,<>"'\]\)}]{1,512})
+'@
+    $patterns = @(
+        @('literal credential assignment', ('(?<![\w])' + $key + '["'']?(?:\s*\])?\s*[:=]\s*' + $value)),
+        @('credential in connection URI', '\b[a-z][a-z0-9+.-]*://[^\s/:@]+:(?<value>[^\s/@]+)@'),
+        @('literal password argument', ('(?:--password|--passwd|/pass(?:word)?)[=:\s]+' + $value)),
+        @('literal password definition', ('define\s*\(\s*["'']' + $key + '["'']\s*,\s*' + $value)),
+        @('XML credential value', ('<(?:password|passwd|pwd|secret|token)>\s*(?:<value>)?\s*' + $value)),
+        @('XML credential setting', ('(?:key|name)\s*=\s*["'']' + $key + '["''][^>\r\n]{0,160}?\bvalue\s*=\s*' + $value)),
+        @('plaintext SecureString input', ('ConvertTo-SecureString\s+' + $value + '\s+-AsPlainText\b'))
+    )
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    $compiled = @($patterns | ForEach-Object { [pscustomobject]@{ Label=$_[0]; Regex=[regex]::new($_[1], [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(200)) } })
+    $stopAt = [DateTime]::UtcNow.AddSeconds(5)
+    $configuredDeadline = Get-Variable -Scope Script -Name CredentialDeadline -ErrorAction SilentlyContinue
+    if ($configuredDeadline) { $stopAt = $configuredDeadline.Value }
+    $lineNumber = 0; $passwordColumn = -1; $pending = $false
+    foreach ($line in ($Text -split '\r?\n')) {
+        $lineNumber++
+        if ($lineNumber % 64 -eq 0 -and [DateTime]::UtcNow -gt $stopAt) { $script:CredentialStats.Bounded++; break }
+        if ($lineNumber -gt 20000 -or $line.Length -gt 16384 -or $line -match '^\s*(?:#|//|;|<!--)') { continue }
+        $reason = ''
+        if ($pending) {
+            $match = [regex]::Match($line, '(?i)^\s*(?:<Value>)?\s*' + $value + '\s*(?:</Value>)?\s*$')
+            if ($match.Success -and (Test-CredentialLiteral $match.Groups['value'].Value)) { $reason = 'labelled password value' }
+            $pending = $false
+        }
+        if ($line -match '-----BEGIN (?:(?:RSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----') { $reason = 'private-key material (contents withheld)' }
+        foreach ($pair in $compiled) {
+            foreach ($match in $pair.Regex.Matches($line)) {
+                if (Test-CredentialLiteral $match.Groups['value'].Value) { $reason = $pair.Label; break }
+            }
+            if ($reason) { break }
+        }
+        if (-not $reason -and $line -match '(?i)\b(?:mysql|mysqldump|sshpass)\b') {
+            foreach ($match in [regex]::Matches($line, '(?:^|\s)-p\s*' + $value)) {
+                if ((Test-CredentialLiteral $match.Groups['value'].Value) -and -not $match.Groups['value'].Value.StartsWith('-')) { $reason = 'literal password in client history' }
+            }
+        }
+        if (-not $reason -and $line -match '(?i)\b(?:curl|wget)\b') {
+            $match = [regex]::Match($line, '(?:^|\s)(?:-u|--user)\s+["'']?[^\s:''"]+:(?<value>[^\s''";]+)')
+            if ($match.Success -and (Test-CredentialLiteral $match.Groups['value'].Value)) { $reason = 'literal user/password client argument' }
+        }
+        if (-not $reason -and $line -match '(?i)\bnet(?:\.exe)?\s+use\b' -and $line -match '(?i)/user:') {
+            $match = [regex]::Match($line, '(?i)\buse\s+\\\\\S+\s+' + $value)
+            if ($match.Success -and (Test-CredentialLiteral $match.Groups['value'].Value)) { $reason = 'literal network-logon history argument' }
+        }
+        if (-not $reason -and $Name -like '*.netrc') {
+            $match = [regex]::Match($line, '(?i)\bpassword\s+' + $value)
+            if ($match.Success -and (Test-CredentialLiteral $match.Groups['value'].Value)) { $reason = 'netrc password entry' }
+        }
+        if (-not $reason -and $Name -like '*.pgpass') {
+            $fields = $line -split '(?<!\\):'
+            if ($fields.Count -eq 5 -and (Test-CredentialLiteral $fields[4])) { $reason = 'pgpass authentication entry' }
+        }
+        $cells = @([regex]::Matches($line, '(?:^|,)("(?:[^"]|"")*"|[^,]*)') | ForEach-Object { $_.Groups[1].Value.Trim().Trim('"') })
+        $lower = @($cells | ForEach-Object { $_.ToLowerInvariant() })
+        if ($lower -contains 'password' -and @($lower | Where-Object { $_ -in @('user','username','account','login') }).Count) {
+            $passwordColumn = [Array]::IndexOf($lower, 'password')
+        }
+        elseif ($passwordColumn -ge 0 -and $cells.Count -gt $passwordColumn -and (Test-CredentialLiteral $cells[$passwordColumn])) { $reason = 'credential table row' }
+        if ($reason) { [void]$result.Add([pscustomobject]@{ Line=$lineNumber; Reason=$reason }) }
+        if ($line -match '(?i)(?:\bpassword\s*:|<Password>)\s*$') { $pending = $true }
+        if ($result.Count -ge 3) { break }
+    }
+    return $result.ToArray()
+}
+
+function Read-CredentialStream {
+    param([IO.Stream]$Stream, [int]$Limit=1048576)
+    $reader = [IO.StreamReader]::new($Stream, [Text.Encoding]::UTF8, $true)
+    try {
+        $buffer = New-Object char[] ($Limit + 1)
+        $count = $reader.ReadBlock($buffer, 0, $buffer.Length)
+        if ($count -gt $Limit) { $script:CredentialStats.Bounded++; $count = $Limit }
+        $text = [string]::new($buffer, 0, $count)
+        if ($text.IndexOf([char]0) -ge 0) { throw 'Binary text is unsupported.' }
+        return $text
+    }
+    finally { $reader.Dispose() }
+}
+
+function ConvertFrom-CredentialXml {
+    param([string]$Text)
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 1048576
+    $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($Text), $settings)
+    try {
+        $document = [Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        $document.Load($reader)
+        return ,$document
+    }
+    finally { $reader.Dispose() }
+}
+
+function Read-CredentialPdf {
+    param([string]$Path)
+    $converter = Get-Command pdftotext.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $converter) { throw 'PDF reader unavailable.' }
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $converter.Source
+    $info.Arguments = '-f 1 -l 20 -layout -nopgbrk "' + $Path + '" -'
+    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::new(); $process.StartInfo = $info
+    try {
+        [void]$process.Start()
+        $errorRead = $process.StandardError.ReadToEndAsync()
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $builder = [Text.StringBuilder]::new()
+        $buffer = New-Object char[] 4096
+        $limited = $false
+        while ($builder.Length -lt 1048576) {
+            $task = $process.StandardOutput.ReadAsync($buffer, 0, [Math]::Min($buffer.Length, 1048576 - $builder.Length))
+            $remaining = [Math]::Max(1, 4000 - [int]$watch.ElapsedMilliseconds)
+            if (-not $task.Wait($remaining) -or $watch.ElapsedMilliseconds -gt 4000) { throw 'PDF reader timeout.' }
+            $count = $task.Result
+            if ($count -eq 0) { break }
+            [void]$builder.Append($buffer, 0, $count)
+        }
+        if ($builder.Length -ge 1048576) { $script:CredentialStats.Bounded++; $limited = $true; if (-not $process.HasExited) { $process.Kill() } }
+        if (-not $process.WaitForExit(1000)) { throw 'PDF reader did not exit.' }
+        if ((-not $limited -and $process.ExitCode -ne 0) -or $builder.Length -eq 0) { throw 'PDF text unavailable.' }
+        return $builder.ToString()
+    }
+    finally {
+        try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+        $process.Dispose()
+    }
+}
+
+function Read-CredentialParts {
+    param([string]$Path)
+    $extension = [IO.Path]::GetExtension($Path).ToLowerInvariant()
+    if ($extension -in @('.zip','.docx','.xlsx','.pptx','.odt','.ods')) {
+        Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            if ($archive.Entries.Count -gt 1024) { throw 'Archive entry limit.' }
+            $total = 0L; $selected = 0; $shared = @(); $returned = 0; $failed = 0
+            $sharedEntry = $archive.GetEntry('xl/sharedStrings.xml')
+            if ($extension -eq '.xlsx' -and $sharedEntry) {
+                if ($sharedEntry.Length -gt 1048576) { throw 'Shared string limit.' }
+                $xml = ConvertFrom-CredentialXml (Read-CredentialStream $sharedEntry.Open())
+                $shared = @($xml.SelectNodes('//*[local-name()="si"]') | ForEach-Object { $_.InnerText })
+                $total += $sharedEntry.Length
+            }
+            foreach ($entry in @($archive.Entries | Sort-Object FullName)) {
+                $name = $entry.FullName
+                if ($name -match '[\t\r\n]|(?:^|[/\\])\.\.(?:[/\\]|$)' -or -not $entry.Name) { continue }
+                if ($extension -ne '.zip') {
+                    if ($name -notmatch '^(?:word/(?:document|header\d+|footer\d+)\.xml|ppt/slides/slide\d+\.xml|xl/worksheets/sheet\d+\.xml|content\.xml)$') { continue }
+                }
+                elseif (-not (Test-CredentialFileName $entry.Name) -or [IO.Path]::GetExtension($name) -in @('.zip','.gz','.docx','.xlsx','.pptx','.odt','.ods','.pdf','.doc','.xls','.kdbx')) { continue }
+                $selected++
+                if ($entry.Length -gt 1048576) { $script:CredentialStats.Bounded++; continue }
+                if ($selected -gt 24 -or $total + $entry.Length -gt 4194304) { $script:CredentialStats.Bounded++; break }
+                $total += $entry.Length
+                try {
+                $text = Read-CredentialStream $entry.Open()
+                if ($extension -ne '.zip') {
+                    $xml = ConvertFrom-CredentialXml $text
+                    if ($name -like 'xl/worksheets/*') {
+                        $rows = foreach ($row in $xml.SelectNodes('//*[local-name()="row"]')) {
+                            $cells = [Collections.Generic.List[string]]::new()
+                            foreach ($cell in $row.ChildNodes) {
+                                $cellText = $cell.InnerText
+                                if ($cell.GetAttribute('t') -eq 's') {
+                                    $index = 0
+                                    if ([int]::TryParse($cellText, [ref]$index) -and $index -ge 0 -and $index -lt $shared.Count) { $cellText = $shared[$index] } else { $cellText = '' }
+                                }
+                                $letters = [regex]::Match($cell.GetAttribute('r'), '^[A-Za-z]+').Value
+                                $column = 0
+                                if ($letters) { foreach ($letter in $letters.ToUpperInvariant().ToCharArray()) { $column = $column * 26 + [int]$letter - 64 } } else { $column = $cells.Count + 1 }
+                                if ($column -gt 256) { continue }
+                                while ($cells.Count -lt $column) { [void]$cells.Add('""') }
+                                $cells[$column - 1] = '"' + $cellText.Replace('"','""') + '"'
+                            }
+                            $cells -join ','
+                        }
+                        $text = $rows -join "`n"
+                    }
+                    else {
+                        $paragraphs = @($xml.SelectNodes('//*[local-name()="p" or local-name()="si"]') | ForEach-Object { $_.InnerText })
+                        $text = if ($paragraphs.Count) { $paragraphs -join "`n" } else { $xml.InnerText }
+                    }
+                }
+                $returned++
+                [pscustomobject]@{ Source=$name; Text=$text }
+                }
+                catch { $failed++ }
+            }
+            if ($failed -gt 0 -and $returned -eq 0) { throw 'Archive members could not be read.' }
+            $script:CredentialStats.Unsupported += $failed
+        }
+        finally { $archive.Dispose() }
+    }
+    elseif ($extension -eq '.gz') {
+        Add-Type -AssemblyName System.IO.Compression
+        $file = [IO.File]::OpenRead($Path)
+        try {
+            $stream = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Decompress)
+            [pscustomobject]@{ Source='gzip text'; Text=(Read-CredentialStream $stream) }
+        }
+        finally { $file.Dispose() }
+    }
+    elseif ($extension -eq '.pdf') { [pscustomobject]@{ Source='PDF text (pages 1-20)'; Text=(Read-CredentialPdf $Path) } }
+    elseif ($extension -in @('.doc','.xls','.kdbx')) { throw 'Opaque document or vault; manual review required.' }
+    else { [pscustomobject]@{ Source='text'; Text=(Read-CredentialStream ([IO.File]::OpenRead($Path))) } }
+}
+
+function Test-CredentialFileName {
+    param([string]$Name)
+    if ($Name -match '(?i)(?:^|[._-])(?:example|sample|template|test|spec)(?:[._-]|$)' -or $Name -like 'lpe-scope*') { return $false }
+    return $Name -match '(?i)(?:history(?:\.txt)?$|^\.env|^\.netrc$|^\.pgpass$|^\.my\.cnf$|^\.git-credentials$|^credentials$|^id_(?:rsa|ed25519|ecdsa)$|\.(?:txt|md|csv|ini|conf|cfg|config|cnf|env|json|ya?ml|xml|properties|toml|php|py|pl|rb|sh|bash|zsh|ps1|bat|cmd|vbs|sql|eml|mbox|bak|old|save|backup|orig|pem|key|docx|xlsx|pptx|odt|ods|pdf|zip|gz|doc|xls|kdbx)$|credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault)'
+}
+
+function Get-CredentialCheckCommands {
+    param([string]$Path, [string]$Source, [int]$Line)
+    $literal = Quote-PowerShellLiteral $Path
+    $metadata = "Get-Item -LiteralPath $literal | Format-List FullName,Length,LastWriteTime"
+    if ($Source -eq 'text') { return @("Get-Content -LiteralPath $literal | Select-Object -Skip $([Math]::Max(0,$Line - 3)) -First 7") }
+    if ($Source -like 'PDF text*') { return @("pdftotext.exe -f 1 -l 20 -layout -nopgbrk $literal - | Select-Object -Skip $([Math]::Max(0,$Line - 3)) -First 7") }
+    if ($Source -eq 'gzip text') {
+        return @('Add-Type -AssemblyName System.IO.Compression', ('$f=[IO.File]::OpenRead(' + $literal + '); try { $r=[IO.StreamReader]::new([IO.Compression.GZipStream]::new($f,[IO.Compression.CompressionMode]::Decompress)); try { $i=0; while (-not $r.EndOfStream -and $i -lt ' + ($Line + 4) + ') { $i++; $line=$r.ReadLine(); if ($i -ge ' + [Math]::Max(1,$Line - 2) + ') { $line } } } finally { $r.Dispose() } } finally { $f.Dispose() }'))
+    }
+    if ($Source -ne 'file') {
+        $member = Quote-PowerShellLiteral $Source
+        if ($Source -like 'xl/worksheets/*') {
+            return @('Add-Type -AssemblyName System.IO.Compression.FileSystem', ('$z=[IO.Compression.ZipFile]::OpenRead(' + $literal + '); try { foreach ($name in @(' + $member + ',''xl/sharedStrings.xml'')) { $e=$z.GetEntry($name); if ($e) { $r=[IO.StreamReader]::new($e.Open()); try { $r.ReadToEnd() } finally { $r.Dispose() } } } } finally { $z.Dispose() }'))
+        }
+        return @('Add-Type -AssemblyName System.IO.Compression.FileSystem', ('$z=[IO.Compression.ZipFile]::OpenRead(' + $literal + '); try { $r=[IO.StreamReader]::new($z.GetEntry(' + $member + ').Open()); try { $r.ReadToEnd() } finally { $r.Dispose() } } finally { $z.Dispose() }'))
+    }
+    return @($metadata)
+}
+
+function Invoke-CredentialFile {
+    param([string]$Path)
+    if (-not (Test-SafeLocalPath $Path) -or $script:CredentialSeen.ContainsKey($Path)) { return }
+    $script:CredentialSeen[$Path] = $true
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $item.Length -eq 0) { return }
+        if ($item.Length -gt 8388608) { $script:CredentialStats.Bounded++; return }
+        $script:CredentialStats.Checked++
+        $script:CredentialStats.Bytes += [Math]::Min($item.Length, 1048576)
+        $hits = 0
+        foreach ($part in @(Read-CredentialParts $Path)) {
+            $matchName = if ($part.Source -eq 'text') { $item.Name } else { $part.Source }
+            foreach ($match in @(Get-CredentialMatches -Text $part.Text -Name $matchName)) {
+                $location = if ($part.Source -eq 'text') { "text:$($match.Line)" } else { "$($part.Source); ExtractedTextLine=$($match.Line)" }
+                Add-Finding -Severity MED -Category credential-content -Title "Credential content: $($item.Name)" `
+                    -Evidence "Path=$Path`nLocation=$location; Match=$($match.Reason); Value=<redacted>" `
+                    -NextCheck 'Review the indicated location locally; identify the account, privileged consumer and whether the credential is current.' `
+                    -Commands (Get-CredentialCheckCommands $Path $part.Source $match.Line) -GroupKey "credential-file:$Path"
+                $hits++
+                if ($hits -ge 3) { break }
+            }
+            if ($hits -ge 3) { break }
+        }
+        if ($hits) { $script:CredentialStats.Matched++ }
+    }
+    catch {
+        $script:CredentialStats.Unsupported++
+        if ([IO.Path]::GetFileName($Path) -match '(?i)credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault|\.kdbx$') {
+            if ($script:CredentialStats.Manual -lt 3) {
+                Add-Finding -Severity MED -Category credential-content -Title 'Credential-themed documents need manual review' `
+                    -Evidence "Path=$Path; Reader unavailable, unsupported, protected or unreadable format; content unconfirmed." `
+                    -NextCheck 'Inspect this document or vault with an appropriate local reader; no credential content was confirmed.' `
+                    -Commands (Get-CredentialCheckCommands $Path file 0) -GroupKey credential:manual-documents
+            }
+            $script:CredentialStats.Manual++
+        }
+    }
+}
+
+function Get-CredentialRoots {
+    $drive = $env:SystemDrive
+    $roots = @("$drive\Users", "$env:ProgramData", "$drive\inetpub\wwwroot", "$drive\xampp", "$drive\wamp64", "$drive\Apache24\conf", "$drive\scripts", "$drive\tools", "$drive\backup", "$drive\backups")
+    $roots += @("$env:windir\Panther\Unattend.xml", "$env:windir\Panther\Unattend\Unattend.xml", "$env:windir\System32\Sysprep\unattend.xml", "$env:windir\System32\Sysprep\sysprep.inf", "$drive\sysprep.inf", "$drive\unattend.xml", "$drive\Windows.old\Windows\Panther\Unattend.xml")
+    if (Test-SafeLocalPath "$drive\Users") {
+        foreach ($profile in @(Get-ChildItem -LiteralPath "$drive\Users" -Directory -Force -ErrorAction SilentlyContinue)) {
+            $roots += @("$($profile.FullName)\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt", "$($profile.FullName)\AppData\Roaming\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt")
+        }
+    }
+    try { $roots += (Get-PSReadLineOption -ErrorAction Stop).HistorySavePath } catch { }
+    if (Get-Variable -Scope Script -Name CredentialConsumerRoots -ErrorAction SilentlyContinue) { $roots += @($script:CredentialConsumerRoots.Keys) }
+    return @($roots | Where-Object { $_ } | Select-Object -Unique)
+}
+
+function Invoke-CredentialHunt {
+    param([string[]]$Roots = @())
+    if ($Roots.Count -eq 0) { $Roots = @(Get-CredentialRoots) }
+    $script:CredentialStats = @{ Status='ran'; Checked=0; Matched=0; Unsupported=0; Bounded=0; Bytes=0L; Manual=0 }
+    $script:CredentialSeen = @{}
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $seconds = if ($Mode -eq 'Full') { 60 } else { 20 }
+    $script:CredentialDeadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    $fileLimit = if ($Mode -eq 'Full') { 2000 } else { 600 }
+    $byteLimit = if ($Mode -eq 'Full') { 134217728 } else { 33554432 }
+    $depthLimit = if ($Mode -eq 'Full') { 9 } else { 6 }
+    $queue = [Collections.Generic.Queue[object]]::new()
+    foreach ($root in $Roots) {
+        if ($watch.Elapsed.TotalSeconds -gt $seconds -or $script:CredentialStats.Checked -ge $fileLimit -or $script:CredentialStats.Bytes -ge $byteLimit) { $script:CredentialStats.Bounded++; break }
+        if (-not (Test-SafeLocalPath $root)) { continue }
+        if ([IO.File]::Exists($root)) { Invoke-CredentialFile $root }
+        elseif ([IO.Directory]::Exists($root)) { $queue.Enqueue([pscustomobject]@{ Path=$root; Depth=0 }) }
+    }
+    $directories = 0
+    while ($queue.Count) {
+        if ($watch.Elapsed.TotalSeconds -gt $seconds -or $script:CredentialStats.Checked -ge $fileLimit -or $script:CredentialStats.Bytes -ge $byteLimit -or $directories -ge 1500) { $script:CredentialStats.Bounded++; break }
+        $directory = $queue.Dequeue(); $directories++
+        try {
+            $entries = @([IO.Directory]::EnumerateFileSystemEntries($directory.Path) | Select-Object -First 4097)
+            if ($entries.Count -gt 4096) { $script:CredentialStats.Bounded++ }
+            foreach ($entry in @($entries | Select-Object -First 4096 | Sort-Object { if ([IO.Path]::GetFileName($_) -match '(?i)history|^\.env|credential|password|onboard') { 0 } else { 1 } }, { $_ })) {
+                if ($watch.Elapsed.TotalSeconds -gt $seconds -or $script:CredentialStats.Checked -ge $fileLimit -or $script:CredentialStats.Bytes -ge $byteLimit) { $script:CredentialStats.Bounded++; break }
+                try {
+                    $attributes = [IO.File]::GetAttributes($entry)
+                    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    $name = [IO.Path]::GetFileName($entry)
+                    if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+                        if ($directory.Depth -lt $depthLimit -and $name -notmatch '^(?i:AppData|\.git|\.cache|\.npm|node_modules|vendor|venv|\.venv|__pycache__|site-packages|dist|build|Package Cache|Packages|Windows|Windows Defender|Windows Defender Advanced Threat Protection)$') {
+                            $queue.Enqueue([pscustomobject]@{ Path=$entry; Depth=($directory.Depth + 1) })
+                        }
+                    }
+                    elseif (Test-CredentialFileName $name) { Invoke-CredentialFile $entry }
+                }
+                catch { $script:CredentialStats.Unsupported++ }
+            }
+        }
+        catch { $script:CredentialStats.Unsupported++ }
+    }
+    $summary = 'Checked={0}; MatchedFiles={1}; Unavailable={2}; LimitsReached={3}; ManualDocuments={4}' -f $script:CredentialStats.Checked, $script:CredentialStats.Matched, $script:CredentialStats.Unsupported, $script:CredentialStats.Bounded, $script:CredentialStats.Manual
+    Add-Section -Title 'Credential hunt coverage (values withheld)' -Lines @($summary, "Roots=$($Roots -join '; ')", 'Text/Office/ZIP/gzip content checks are on by default. PDF text needs pdftotext.exe. No archive extraction, recursive archives, OCR or protected-store decoding.')
+    Write-Ui -Text "Credential hunt: $summary" -Level Muted
+}
+
 function Collect-CredentialClues {
     $lines = New-Object 'System.Collections.Generic.List[string]'
     $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
@@ -734,48 +1093,7 @@ function Collect-CredentialClues {
         }
     }
 
-    $candidateFiles = @(
-        "$env:windir\Panther\Unattend.xml",
-        "$env:windir\Panther\Unattend\Unattend.xml",
-        "$env:windir\System32\Sysprep\unattend.xml",
-        "$env:windir\System32\Sysprep\sysprep.inf",
-        "$env:SystemDrive\sysprep.inf",
-        "$env:SystemDrive\inetpub\wwwroot\web.config",
-        "$env:SystemDrive\unattend.xml",
-        "$env:SystemDrive\Windows.old\Windows\Panther\Unattend.xml"
-    )
-    foreach ($path in $candidateFiles) {
-        if (-not (Test-SafeLocalPath $path)) { continue }
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        $item = Invoke-Check -Name "Credential clue metadata: $path" -ScriptBlock { Get-Item -LiteralPath $path -Force }
-        $signal = Get-AclSignal -Path $path
-        [void]$lines.Add("CandidateFile=$path Size=$($item.Length) Owner=$($signal.Owner) ContentRead=false")
-        Add-Finding -Severity 'MED' -Category 'credential-clue' `
-            -Title "Setup or application configuration exists: $path" `
-            -Evidence "Path=$path; Size=$($item.Length); Content was not read." `
-            -NextCheck 'Review the referenced setup file for an account that could have higher privileges.' `
-            -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $path) -TotalCount 120")
-    }
-
-    $historyPaths = @()
-    try { $historyPaths += (Get-PSReadLineOption -ErrorAction Stop).HistorySavePath } catch { }
-    if ($env:APPDATA) {
-        $historyPaths += @("$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt", "$env:APPDATA\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt")
-    }
-    foreach ($historyPath in @($historyPaths | Where-Object { $_ } | Select-Object -Unique)) {
-        if (-not (Test-SafeLocalPath $historyPath)) { continue }
-        try {
-        if ($historyPath -and (Test-Path -LiteralPath $historyPath -PathType Leaf)) {
-            $historyItem = Get-Item -LiteralPath $historyPath -Force
-            [void]$lines.Add("PowerShellHistory=$historyPath Size=$($historyItem.Length) ContentRead=false")
-            if ($historyItem.Length -gt 0) { Add-Finding -Severity 'MED' -Category 'user-trail' `
-                -Title 'PowerShell history file exists' `
-                -Evidence "Path=$historyPath; Size=$($historyItem.Length); Content was not read." `
-                -NextCheck 'Check for runas, remote sessions, backup scripts, and credentials associated with another account.' `
-                -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $historyPath) -Tail 80") -GroupKey credential:history }
-        }
-        } catch { }
-    }
+    Invoke-CredentialHunt
 
     if (Get-Command cmdkey.exe -ErrorAction SilentlyContinue) {
         $cmdkey = Invoke-Check -Name 'Credential Manager references' -ScriptBlock { & cmdkey.exe /list 2>$null }
@@ -791,13 +1109,13 @@ function Collect-CredentialClues {
 
     $secretNames = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '(?i)pass(word)?|passwd|secret|token|api[_-]?key|credential' } | Sort-Object)
     if ($secretNames.Count -gt 0) {
-        [void]$lines.Add("CredentialLikeEnvironmentNames=$($secretNames -join ',') ValuesRead=false")
+        [void]$lines.Add("CredentialLikeEnvironmentNames=$($secretNames -join ',') ValuesRetained=false")
         Add-Finding -Severity 'LOW' -Category 'credential-clue' `
             -Title 'Credential-like environment variable names are present' `
-            -Evidence "Names=$($secretNames -join ','); values were not read or retained." `
+            -Evidence "Names=$($secretNames -join ','); values were not retained." `
             -NextCheck 'Trace where each variable is defined and whether it is reused by a higher-privilege service; keep values out of reports.'
     }
-    Add-Section -Title 'Credential clues (values and file contents not collected)' -Lines $lines.ToArray()
+    Add-Section -Title 'Credential references (values withheld)' -Lines $lines.ToArray()
 }
 
 function Collect-LoopbackListeners {
@@ -843,6 +1161,10 @@ function Invoke-DemoData {
         -Evidence 'Task=\Demo\Maintenance; Execute=helper.exe; WorkingDirectory=C:\Demo; ParentCreateFiles=true; Principal=SYSTEM' `
         -NextCheck 'Confirm the task working directory, resolved helper, directory rights and replacement conditions.' `
         -Commands (Get-TaskCheckCommands -Name 'Maintenance' -Path '\Demo\')
+    Add-Finding -Severity MED -Category credential-content -Title 'Credential content: settings.config.bak' `
+        -Evidence "Path=C:\Lab Backups\settings.config.bak`nLocation=text:42; Match=literal credential assignment; Value=<redacted>; Synthetic=true" `
+        -NextCheck 'Review the indicated lines locally and identify the associated service account.' `
+        -Commands (Get-CredentialCheckCommands 'C:\Lab Backups\settings.config.bak' text 42)
     Add-Finding -Severity LOW -Category context -Title 'Ordinary inventory noise' -Evidence 'Normal system inventory' -NextCheck 'Not an action candidate.'
     return [pscustomobject][ordered]@{
         ComputerName = 'DEMO-WIN11'
@@ -882,6 +1204,7 @@ function Get-ReportObject {
             Low      = Get-SeverityCount 'LOW'
         }
         SafetyStats   = $script:Stats
+        CredentialHunt = $script:CredentialStats
         Findings      = $script:Findings.ToArray()
         Errors        = $script:Errors.ToArray()
         Sections      = $script:Sections.ToArray()
@@ -889,7 +1212,7 @@ function Get-ReportObject {
             'Findings are prioritized reconnaissance candidates, not proof of exploitability.',
             'ACL matches are signals only; evaluate deny ACEs, inheritance, integrity level, and exact effective access.',
             'No service/task/installer/device/IPC endpoint was triggered and no network requests were made.',
-            'Credential values and file contents are excluded; credential-like text is redacted before retention.'
+            'Bounded local file contents are inspected for credential signals. Reports retain paths, locations and match types; file-hunt values are withheld.'
         )
     }
 }

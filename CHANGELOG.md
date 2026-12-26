@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0
+
+- Enable bounded credential content hunting by default on Linux and Windows; Full mode only raises scan budgets.
+- Match concrete configuration values, connection strings/URIs, history authentication arguments, credential tables, plaintext mail and private-key headers.
+- Read DOCX/XLSX/PPTX/ODT/ODS, ZIP members and gzip text without filesystem extraction. Read the first 20 PDF pages when pdftotext is available.
+- Add focused home/profile, application, document and backup paths, including Windows application directories referenced by services/tasks.
+- Replace existence-only config/history alerts with content signals. Suppress blank/dynamic/placeholder values, sample files, dependency directories and repeated findings per file.
+- Retain paths, line/member locations and match types, never file-hunt values. Attach exact quoted manual inspection commands and group relevant unsupported documents for review.
+- Bound time, depth, file count, input sizes and archive expansion; reject XML declarations and skip links/reparse points. Isolate Python imports and avoid bytecode writes.
+- Add shared positive/negative matcher fixtures and synthetic real-file tests for documents, archives, UTF-16, corrupt members, limits, metadata quoting and value withholding on both platforms.
+
 ## 1.2.0
 
 - Enable ANSI colors by default on both platforms, including remote/non-TTY shells. Keep top 10 candidates, next commands and `NO_COLOR` support without display arguments.

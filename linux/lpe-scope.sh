@@ -6,7 +6,7 @@ set -uo pipefail
 umask 077
 export LC_ALL=C
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 MODE="quick"
 MAX_ITEMS=80
 COMMAND_TIMEOUT=6
@@ -48,12 +48,12 @@ Usage:
 
 Options:
   --quick               Fast, focused scan (default)
-  --full                Broader filesystem and credential-path scan
+  --full                Raise filesystem and credential scan budgets (hunt is on by default)
   --report FILE         Save a plain-text report
   --html FILE           Save a standalone HTML report
   --max-items N         Maximum lines shown per evidence block (default: 80)
   --timeout SEC         Per-command timeout (quick: 6s, full: 20s)
-  --reveal-secrets      Include matched secret values; default shows names/paths only
+  --reveal-secrets      Reveal legacy process-text matches; file-hunt values stay withheld
   --no-color            Disable ANSI colors
   --quiet               Show findings only; reports still contain evidence
   --details             Print supporting evidence (default: compact candidates)
@@ -799,99 +799,466 @@ collect_suid_and_capabilities() {
   fi
 }
 
-collect_secrets_and_user_trails() {
-  local env_matches="" env_names="" candidates="" depth root content_hits="" history_hits="" key_hits="" private_keys="" path
-  local history_commands="" key_commands="" content_commands="" config_hits="" config_commands="" count=0
-  local -a secret_roots=() content_roots=()
-  env_matches=$(env 2>/dev/null | grep -Ei '(^|_)(pass(word)?|passwd|secret|token|api_?key|credential|auth)=' || true)
-  if [[ -n $env_matches ]]; then
-    if ((REVEAL_SECRETS)); then
-      env_names=$env_matches
-    else
-      env_names=$(cut -d= -f1 <<<"$env_matches" | sort -u | sed 's/$/=<redacted>/')
-    fi
-  else
-    env_names="No credential-like variable names found."
-  fi
-  add_section "Credential-like environment variables" "$env_names"
+credential_check_commands() {
+  local path=$1 source=$2 line=$3 quoted start
+  quoted=$(shell_quote "$path")
+  start=$((line > 2 ? line - 2 : 1))
+  case "$source" in
+    text) printf "sed -n '%s,%sp' -- %s" "$start" "$((line + 4))" "$quoted" ;;
+    'PDF text'*) printf "pdftotext -f 1 -l 20 -layout -nopgbrk %s - | sed -n '%s,%sp'" "$quoted" "$start" "$((line + 4))" ;;
+    'gzip text') printf "gzip -cd -- %s | sed -n '%s,%sp'" "$quoted" "$start" "$((line + 4))" ;;
+    file) printf 'ls -l -- %s\nfile -- %s' "$quoted" "$quoted" ;;
+    xl/worksheets/*) printf "python3 -I -B -c '%s' %s %s" 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); names=[sys.argv[2],"xl/sharedStrings.xml"]; print("\n".join(z.read(n).decode("utf-8","replace") for n in names if n in z.namelist())); z.close()' "$quoted" "$(shell_quote "$source")" ;;
+    *) printf "python3 -I -B -c '%s' %s %s" 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(z.read(sys.argv[2]).decode("utf-8", "replace")); z.close()' "$quoted" "$(shell_quote "$source")" ;;
+  esac
+}
 
-  depth=4
-  [[ $MODE == full ]] && depth=7
-  for root in /home /root /var/www /opt /srv; do
-    [[ -d $root ]] && secret_roots+=("$root")
-  done
-  if ((${#secret_roots[@]})); then
-    candidates=$(run_limited_quiet find "${secret_roots[@]}" -xdev -maxdepth "$depth" -type f -readable \( -name '.*history' -o -name '.netrc' -o -name '.pgpass' -o -name 'credentials' -o -name 'config.json' -o -name '.env' -o -name '.htpasswd' -o -name 'wp-config.php' -o -name 'config.php' -o -name 'settings.py' -o -name 'application.properties' -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.pem' -o -name '*.key' -o -name '*.kdbx' -o -name '*.bak' -o -name '*.old' -o -name '*.save' \) -printf '%M\t%u:%g\t%p\n' || true)
-  fi
-  candidates=$(printf '%s\n' "$candidates" | sed '/^[[:space:]]*$/d' | sort -u)
-  while IFS=$'\t' read -r _ _ path; do
-    [[ -r $path ]] || continue
-    if grep -qE -- '-----BEGIN ((RSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----' "$path" 2>/dev/null; then
-      private_keys+="${private_keys:+$'\n'}$path"
-    fi
-  done <<<"$candidates"
-  add_section "Readable credential and user-trail candidates" "${candidates:-None found in focused paths.}"
-  while IFS=$'\t' read -r _ _ path; do
-    [[ -r $path && -s $path ]] || continue
-    case "$path" in
-      *history|*/.netrc|*/.pgpass)
-        history_commands+="${history_commands:+$'\n'}tail -n 60 -- $(shell_quote "$path")"
-        ;;
-      */.env|*/wp-config.php|*/config.php|*/settings.py|*/application.properties|*/credentials)
-        config_hits+="${config_hits:+$'\n'}$path"
-        config_commands+="${config_commands:+$'\n'}sed -n '1,100p' -- $(shell_quote "$path")"
-        ;;
+credential_fallback_matches() {
+  # Core text checks remain available without Python; no matched value is emitted.
+  head -c 1048576 -- "$1" 2>/dev/null | awk '
+    BEGIN { hits=0 }
+    /^[ \t]*(#|\/\/|;|<!--)/ { next }
+    length($0)>16384 { next }
+    {
+      low=tolower($0); reason=""
+      if($0 ~ /-----BEGIN ((RSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----/) reason="private-key material (contents withheld)"
+      if(match(low, /([a-z0-9_.-]*(password|passwd|secret|token)|pwd|pass|api[_-]?key)[\042\047]?[ \t]*[:=][ \t]*/)) {
+        value=substr($0,RSTART+RLENGTH); sub(/^[\042\047]/,"",value); sub(/[\042\047;, \t].*$/,"",value)
+        if(value!="" && value !~ /(^\$[a-zA-Z_][a-zA-Z0-9_]*$|\$\{|\$\(|%[a-zA-Z_][a-zA-Z0-9_]*%|[<{(])/ && tolower(value) !~ /^(os\.environ|process\.env|read-host|convertto-)/ && tolower(value) !~ /^(null|none|true|false|undefined|changeme|change_me|changeit|example|dummy|redacted|required|optional|disabled|enabled|string|this|that|the|not|must|should|never|please|your[_-].*|sample[_-].*|\*+|\?+|x{3,}|!vault|!env)$/) reason="literal credential assignment"
+      }
+      if(reason!="") { printf "%d\t%s\n",NR,reason; if(++hits>=3) exit }
+    }'
+}
+
+credential_fallback_scan() {
+  local path name size line reason checked=0 matched=0 had=0 count=0
+  while IFS= read -r -d '' path; do
+    [[ $path != *$'\t'* && $path != *$'\n'* ]] || continue
+    name=${path##*/}
+    [[ $name == lpe-scope* || $name =~ (^|[._-])(example|sample|template|test|spec)([._-]|$) ]] && continue
+    case "${name,,}" in
+      *.pdf|*.docx|*.xlsx|*.pptx|*.odt|*.ods|*.zip|*.gz|*.doc|*.xls|*.kdbx)
+        if [[ ${name,,} =~ credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault|\.kdbx$ ]]; then
+          printf 'MANUAL\t%s\tfile\t0\tDocument reader unavailable without Python; content unconfirmed\n' "$path"
+        fi
+        continue ;;
+      *history|.env*|.netrc|.pgpass|.my.cnf|.git-credentials|credentials|id_rsa|id_ed25519|*.txt|*.md|*.csv|*.ini|*.conf|*.cfg|*.config|*.cnf|*.json|*.yaml|*.yml|*.xml|*.properties|*.php|*.py|*.sh|*.ps1|*.bat|*.cmd|*.sql|*.eml|*.mbox|*.bak|*.old|*.save|*.backup|*.pem|*.key) ;;
+      *) continue ;;
     esac
-  done <<<"$candidates"
-  if [[ -n $history_commands ]]; then
-    history_hits=$(grep -Ei 'history|\.netrc|\.pgpass' <<<"$candidates" || true)
-    add_finding MED credentials "Readable history or authentication helper files" \
-      "$(limit_text "$history_hits")" \
-      "Review sudo, su, backup and database trails for another account or a privileged script." \
-      "$(printf '%s\n' "$history_commands" | head -n 3)"
-  fi
-  if [[ -n $config_hits ]]; then
-    add_finding MED credentials 'Readable application credential/config files' "$config_hits" \
-      'Inspect these files locally for service accounts or credentials relevant to a higher-privilege user.' \
-      "$(printf '%s\n' "$config_commands" | head -n 3)"
-  fi
-  while IFS= read -r path; do
-    [[ -f $path ]] || continue
-    key_hits+="${key_hits:+$'\n'}$(file_meta "$path")"
-    key_commands+="${key_commands:+$'\n'}ls -l -- $(shell_quote "$path")"$'\n'"file -- $(shell_quote "$path")"
-  done <<<"$private_keys"
-  if [[ -n $key_hits ]]; then
-    add_finding HIGH credentials "Readable private-key candidate" \
-      "$(limit_text "$key_hits")" \
-      "Confirm file type and ownership, then correlate the account with known lab access." \
-      "$(printf '%s\n' "$key_commands" | head -n 6)"
-  fi
+    checked=$((checked + 1)); had=0
+    while IFS=$'\t' read -r line reason; do
+      [[ $line =~ ^[0-9]+$ ]] || continue
+      printf 'MATCH\t%s\ttext\t%s\t%s\n' "$path" "$line" "$reason"
+      had=1
+    done < <(credential_fallback_matches "$path")
+    matched=$((matched + had))
+    ((checked >= 300)) && break
+  done < <(run_limited_quiet find "$@" -xdev -maxdepth 6 \( -name .git -o -name .cache -o -name node_modules -o -name vendor -o -name .venv -o -name venv \) -prune -o -type f -readable -size -1024k -print0 || true)
+  printf 'STATS\tchecked=%s; matched=%s; fallback=text-only; bounded=unknown; Python unavailable\n' "$checked" "$matched"
+}
 
-  if [[ $MODE == full ]]; then
-    for root in /var/www /opt /srv; do
-      [[ -d $root ]] && content_roots+=("$root")
-    done
-  fi
-  if ((${#content_roots[@]})); then
-    content_hits=$(run_limited_quiet find "${content_roots[@]}" -xdev -maxdepth "$((depth + 2))" \( -name .git -o -name node_modules -o -name .cache -o -name vendor \) -prune -o -type f -readable -size -2M \( -name '*.conf' -o -name '*.ini' -o -name '*.env' -o -name '.env' -o -name '*config*.php' -o -name '*settings*.py' -o -name '*.properties' \) -exec grep -IlE '(pass(word)?|passwd|secret|token|api[_-]?key|credentials)[[:space:]]*[:=]' '{}' + || true)
-  fi
-  content_hits=$(printf '%s\n' "$content_hits" | sed '/^[[:space:]]*$/d' | sort -u)
-  if [[ $MODE == quick ]]; then
-    add_section "Files containing credential-like assignments (paths only)" "Content search is skipped in quick mode. Known credential/config filenames were still enumerated; use --full for content matching."
-  else
-    add_section "Files containing credential-like assignments (paths only)" "${content_hits:-None found in scanned paths.}"
-  fi
-  if [[ -n $content_hits ]]; then
-    while IFS= read -r path; do
-      [[ -n $path ]] || continue
-      content_commands+="${content_commands:+$'\n'}sed -n '1,100p' -- $(shell_quote "$path")"
-      count=$((count + 1)); ((count >= 3)) && break
-    done <<<"$content_hits"
-    add_finding MED credentials "Readable files contain credential-like assignments" \
-      "$(limit_text "$content_hits")" \
-      "Inspect relevant application configs and identify the associated service account." \
-      "$content_commands"
-  fi
+credential_python_scan() {
+  python3 -I -B - "$MODE" "$@" <<'LPE_CREDENTIAL_PY'
+import csv
+import gzip
+import io
+import itertools
+import os
+import re
+import stat
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+import xml.etree.ElementTree as ET
+
+# Embedded in the Bash distribution. Only locations and match types leave this process.
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='backslashreplace')
+mode, *roots = sys.argv[1:]
+full = mode == 'full'
+deadline = time.monotonic() + (60 if full else 20)
+file_limit, byte_limit, depth_limit = (2000, 128 << 20, 9) if full else (600, 32 << 20, 6)
+text_limit, archive_limit = 1 << 20, 8 << 20
+stats = dict(checked=0, matched=0, unreadable=0, unsupported=0, bounded=0, bytes=0)
+seen = set()
+extensions = set('.txt .md .csv .ini .conf .cfg .config .cnf .env .json .yml .yaml .xml .properties .toml .php .py .pl .rb .sh .bash .zsh .ps1 .bat .cmd .vbs .sql .eml .mbox .bak .old .save .backup .orig .pem .key .docx .xlsx .pptx .odt .ods .pdf .zip .gz .doc .xls .kdbx'.split())
+special = {'.netrc', '.pgpass', '.my.cnf', '.git-credentials', 'credentials', 'id_rsa', 'id_ed25519', 'id_ecdsa'}
+prune = {'.git', '.cache', '.npm', '.cargo', '.rustup', '.local', 'node_modules', 'vendor', 'venv', '.venv', '__pycache__', 'site-packages', 'dist', 'build'}
+theme = re.compile(r'(?i)(credential|password|passwd|onboard|new.employee|handover|account.access|login.detail|access.detail|vault)')
+key = r'(?:[a-z0-9_.-]*(?:password|passwd|secret|token)|(?:[a-z0-9]+[_-])?(?:pass|pwd|api[_-]?key))'
+value = r'''(?P<value>"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\s;,<>"'\]\)}]{1,512})'''
+assignment = re.compile(r'''(?i)(?<![\w])(?P<key>''' + key + r''')["']?(?:\s*\])?\s*[:=]\s*''' + value)
+patterns = [
+    ('literal credential assignment', assignment),
+    ('credential in connection URI', re.compile(r'(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:(?P<value>[^\s/@]+)@')),
+    ('literal password argument', re.compile(r'''(?i)(?:--password|--passwd|/pass(?:word)?)[=:\s]+''' + value)),
+    ('literal password definition', re.compile(r'''(?i)define\s*\(\s*["']''' + key + r'''["']\s*,\s*''' + value)),
+    ('XML credential value', re.compile(r'''(?i)<(?:password|passwd|pwd|secret|token)>\s*(?:<value>)?\s*''' + value)),
+    ('XML credential setting', re.compile(r'''(?i)(?:key|name)\s*=\s*["']''' + key + r'''["'][^>\r\n]{0,160}?\bvalue\s*=\s*''' + value)),
+    ('plaintext SecureString input', re.compile(r'''(?i)ConvertTo-SecureString\s+''' + value + r'''\s+-AsPlainText\b''')),
+]
+placeholder = re.compile(r'(?i)^(?:null|none|true|false|undefined|changeme|change_me|changeit|example|dummy|redacted|required|optional|disabled|enabled|string|this|that|the|not|must|should|never|please|not.set|your[_-].*|insert[_-].*|replace[_-].*|sample[_-].*|\*+|\?+|x{3,}|\.{3,}|!vault|!env)$')
+
+def literal(raw):
+    raw = raw.strip().strip('"\'')
+    if not raw or placeholder.fullmatch(raw):
+        return False
+    if re.search(r'^\$[A-Za-z_][\w]*$|\$\{|\$\(|%[A-Za-z_][\w]*%|\{\{|\}\}|^<|^\[|^\(|^@[({]|^/|(?i:process\.env|os\.environ|os\.getenv|getenv\(|getpass\(|Read-Host|ConvertTo-|^ENC\()', raw):
+        return False
+    return True
+
+def matches(text, name):
+    hits = []
+    password_column = None
+    pending = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if number % 64 == 0 and time.monotonic() > deadline:
+            stats['bounded'] += 1
+            break
+        if number > 20000 or len(line) > 16384:
+            continue
+        if re.match(r'^\s*(?:#|//|;|<!--)', line):
+            continue
+        reason = None
+        if pending:
+            m = re.fullmatch(r'\s*(?:<Value>)?\s*' + value + r'\s*(?:</Value>)?\s*', line, re.I)
+            if m and literal(m.group('value')):
+                reason = 'labelled password value'
+            pending = False
+        if re.search(r'-----BEGIN (?:(?:RSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----', line):
+            reason = 'private-key material (contents withheld)'
+        for label, pattern in patterns:
+            if any(literal(m.group('value')) for m in pattern.finditer(line)):
+                reason = label
+                break
+        if reason is None and re.search(r'(?i)\b(?:mysql|mysqldump|sshpass)\b', line):
+            for m in re.finditer(r'(?:^|\s)-p\s*' + value, line):
+                if literal(m.group('value')) and not m.group('value').startswith('-'):
+                    reason = 'literal password in client history'
+        if reason is None and re.search(r'(?i)\b(?:curl|wget)\b', line):
+            m = re.search(r'''(?:^|\s)(?:-u|--user)\s+["']?[^\s:'"]+:(?P<value>[^\s'";]+)''', line)
+            if m and literal(m.group('value')):
+                reason = 'literal user/password client argument'
+        if reason is None and re.search(r'(?i)\bnet(?:\.exe)?\s+use\b', line) and re.search(r'(?i)/user:', line):
+            m = re.search(r'''(?i)\buse\s+\\\\\S+\s+''' + value, line)
+            if m and literal(m.group('value')):
+                reason = 'literal network-logon history argument'
+        if reason is None and name.lower().endswith('.netrc'):
+            m = re.search(r'(?i)\bpassword\s+' + value, line)
+            if m and literal(m.group('value')):
+                reason = 'netrc password entry'
+        if reason is None and name.lower().endswith('.pgpass'):
+            fields = re.split(r'(?<!\\):', line)
+            if len(fields) == 5 and literal(fields[4]):
+                reason = 'pgpass authentication entry'
+        try:
+            cells = next(csv.reader([line]))
+            lower = [c.strip().lower() for c in cells]
+            if 'password' in lower and any(c in lower for c in ('user', 'username', 'account', 'login')):
+                password_column = lower.index('password')
+            elif password_column is not None and len(cells) > password_column and literal(cells[password_column]):
+                reason = 'credential table row'
+        except (csv.Error, StopIteration):
+            pass
+        if reason and (number, reason) not in hits:
+            hits.append((number, reason))
+        if re.search(r'(?i)(?:\bpassword\s*:|<Password>)\s*$', line):
+            pending = True
+        if len(hits) >= 3:
+            break
+    return hits
+
+def decode(data):
+    if data.startswith(b'\xff\xfe') or data.startswith(b'\xfe\xff'):
+        return data.decode('utf-16', errors='replace')
+    if b'\0' in data[:4096]:
+        raise ValueError('binary')
+    return data.decode('utf-8-sig', errors='replace')
+
+def xml_root(data):
+    if re.search(br'<!\s*(?:DOCTYPE|ENTITY)', data, re.I):
+        raise ValueError('XML declarations refused')
+    return ET.fromstring(data)
+
+def xml_text(data):
+    root = xml_root(data)
+    rows = []
+    for element in root.iter():
+        local = element.tag.rsplit('}', 1)[-1]
+        if local in ('p', 'si'):
+            rows.append(''.join(element.itertext()))
+    return '\n'.join(rows) if rows else ''.join(root.itertext())
+
+def zip_parts(path, office):
+    total = 0
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        if len(infos) > 1024:
+            raise ValueError('archive entry limit')
+        shared = []
+        if path.lower().endswith('.xlsx') and 'xl/sharedStrings.xml' in z.namelist():
+            info = z.getinfo('xl/sharedStrings.xml')
+            if info.flag_bits & 1 or info.file_size > text_limit:
+                raise ValueError('unsupported shared strings')
+            with z.open(info) as stream:
+                data = stream.read(text_limit + 1)
+            if len(data) > text_limit:
+                raise ValueError('shared strings limit')
+            shared = [''.join(e.itertext()) for e in xml_root(data) if e.tag.endswith('}si') or e.tag == 'si']
+            total += len(data)
+        selected = 0
+        produced = 0
+        failed = 0
+        for info in sorted(infos, key=lambda i: (not bool(theme.search(i.filename)), i.filename)):
+            name = info.filename
+            if info.flag_bits & 1:
+                failed += 1
+                continue
+            if info.is_dir() or any(c in name for c in '\t\r\n') or '..' in name.replace('\\', '/').split('/'):
+                continue
+            if office:
+                if not re.fullmatch(r'(?:word/(?:document|header\d+|footer\d+)\.xml|ppt/slides/slide\d+\.xml|xl/worksheets/sheet\d+\.xml|content\.xml)', name):
+                    continue
+            elif os.path.splitext(name)[1].lower() not in extensions - {'.zip', '.gz', '.docx', '.xlsx', '.pptx', '.odt', '.ods', '.pdf', '.doc', '.xls', '.kdbx'} and os.path.basename(name) not in special:
+                continue
+            selected += 1
+            if info.file_size > text_limit:
+                stats['bounded'] += 1
+                continue
+            if selected > 24 or total + info.file_size > 4 * text_limit:
+                stats['bounded'] += 1
+                break
+            if time.monotonic() > deadline:
+                break
+            try:
+                with z.open(info) as stream:
+                    data = stream.read(text_limit + 1)
+                if len(data) > text_limit:
+                    stats['bounded'] += 1
+                    continue
+                total += len(data)
+                if name.startswith('xl/worksheets/'):
+                    lines = []
+                    for row in xml_root(data).iter():
+                        if row.tag.rsplit('}', 1)[-1] != 'row':
+                            continue
+                        cells = []
+                        for cell in row:
+                            cell_text = ''.join(cell.itertext())
+                            if cell.get('t') == 's':
+                                cell_text = shared[int(cell_text)] if cell_text.isdigit() and int(cell_text) < len(shared) else ''
+                            letters = re.match(r'[A-Za-z]+', cell.get('r', ''))
+                            column = 0
+                            if letters:
+                                for letter in letters.group().upper():
+                                    column = column * 26 + ord(letter) - 64
+                            else:
+                                column = len(cells) + 1
+                            if column > 256:
+                                continue
+                            while len(cells) < column:
+                                cells.append('')
+                            cells[column - 1] = cell_text
+                        line = io.StringIO()
+                        csv.writer(line).writerow(cells)
+                        lines.append(line.getvalue().strip('\r\n'))
+                    text = '\n'.join(lines)
+                else:
+                    text = xml_text(data) if office else decode(data)
+                produced += 1
+                yield name, text
+            except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile, RuntimeError, EOFError, NotImplementedError):
+                failed += 1
+        if failed and not produced:
+            raise ValueError('archive members could not be read')
+        stats['unsupported'] += failed
+
+def read_parts(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ('.docx', '.xlsx', '.pptx', '.odt', '.ods', '.zip'):
+        yield from zip_parts(path, ext != '.zip')
+    elif ext == '.gz':
+        with gzip.open(path, 'rb') as stream:
+            data = stream.read(text_limit + 1)
+        if len(data) > text_limit:
+            stats['bounded'] += 1
+        yield 'gzip text', decode(data[:text_limit])
+    elif ext == '.pdf':
+        import shutil
+        converter = shutil.which('pdftotext')
+        if not converter:
+            raise ValueError('PDF reader unavailable')
+        # - limits output to stdout; no extracted files or passwords are supplied.
+        with subprocess.Popen([converter, '-f', '1', '-l', '20', '-layout', '-nopgbrk', path, '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            def stop_reader():
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            timer = threading.Timer(min(4, max(.1, deadline - time.monotonic())), stop_reader)
+            timer.start()
+            try:
+                data = process.stdout.read(text_limit + 1)
+                limited = len(data) > text_limit
+                if limited:
+                    stop_reader()
+                process.wait(timeout=1)
+            finally:
+                timer.cancel()
+            if (process.returncode != 0 and not limited) or not data.strip():
+                raise ValueError('PDF text unavailable')
+        if len(data) > text_limit:
+            stats['bounded'] += 1
+        yield 'PDF text (pages 1-20)', decode(data[:text_limit])
+    elif ext in ('.doc', '.xls', '.kdbx'):
+        raise ValueError('opaque document or vault')
+    else:
+        with open(path, 'rb') as stream:
+            data = stream.read(text_limit + 1)
+        if len(data) > text_limit:
+            stats['bounded'] += 1
+        yield 'text', decode(data[:text_limit])
+
+def emit(kind, path, source, line, reason):
+    if not any(c in path + source for c in '\r\n\t'):
+        print('\t'.join((kind, path, source, str(line), reason)), flush=True)
+
+def inspect(path):
+    try:
+        meta = os.stat(path, follow_symlinks=False)
+        identity = (meta.st_dev, meta.st_ino)
+        if identity in seen or not stat.S_ISREG(meta.st_mode):
+            return
+        seen.add(identity)
+        if meta.st_size == 0:
+            return
+        if meta.st_size > archive_limit:
+            stats['bounded'] += 1
+            if theme.search(os.path.basename(path)):
+                emit('MANUAL', path, 'file', 0, 'size limit; content not checked')
+            return
+        stats['checked'] += 1
+        stats['bytes'] += min(meta.st_size, text_limit)
+        found = 0
+        for source, text in read_parts(path):
+            for line, reason in matches(text, os.path.basename(path) if source == 'text' else source):
+                emit('MATCH', path, source, line, reason)
+                found += 1
+                if found >= 3:
+                    break
+            if found >= 3:
+                break
+        if found:
+            stats['matched'] += 1
+    except PermissionError:
+        stats['unreadable'] += 1
+    except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile, RuntimeError, EOFError, NotImplementedError, subprocess.TimeoutExpired):
+        stats['unsupported'] += 1
+        if theme.search(os.path.basename(path)) or path.lower().endswith('.kdbx'):
+            emit('MANUAL', path, 'file', 0, 'reader unavailable, unsupported, protected or unreadable format; content unconfirmed')
+
+def eligible(name):
+    low = name.lower()
+    if re.search(r'(?i)(?:^|[._-])(?:example|sample|template|test|spec)(?:[._-]|$)', low) or low.startswith('lpe-scope'):
+        return False
+    return low in special or low.endswith('history') or low.startswith('.env') or os.path.splitext(low)[1] in extensions or theme.search(low)
+
+def priority(entry):
+    name = entry.name.lower()
+    return (0 if name in special or name.endswith('history') or name.startswith('.env') else 1 if theme.search(name) else 2, name)
+
+for root in roots:
+    if time.monotonic() > deadline or stats['checked'] >= file_limit or stats['bytes'] >= byte_limit:
+        stats['bounded'] += 1
+        break
+    try:
+        if os.path.islink(root):
+            continue
+        if os.path.isfile(root):
+            inspect(root)
+            continue
+        device = os.stat(root).st_dev
+        queue = [(root, 0)]
+        directories = 0
+        while queue:
+            directory, depth = queue.pop(0)
+            directories += 1
+            if time.monotonic() > deadline or stats['checked'] >= file_limit or stats['bytes'] >= byte_limit or directories > 1500:
+                stats['bounded'] += 1
+                break
+            try:
+                with os.scandir(directory) as scan:
+                    entries = list(itertools.islice(scan, 4097))
+                if len(entries) > 4096:
+                    stats['bounded'] += 1
+                    entries = entries[:4096]
+                for entry in sorted(entries, key=priority):
+                    if time.monotonic() > deadline or stats['checked'] >= file_limit or stats['bytes'] >= byte_limit:
+                        stats['bounded'] += 1
+                        break
+                    try:
+                        if entry.is_symlink() or entry.stat(follow_symlinks=False).st_dev != device:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < depth_limit and entry.name.lower() not in prune:
+                                queue.append((entry.path, depth + 1))
+                        elif entry.is_file(follow_symlinks=False) and eligible(entry.name):
+                            inspect(entry.path)
+                    except OSError:
+                        stats['unreadable'] += 1
+            except OSError:
+                stats['unreadable'] += 1
+    except OSError:
+        stats['unreadable'] += 1
+print('STATS\t' + '; '.join('%s=%s' % item for item in stats.items()), flush=True)
+LPE_CREDENTIAL_PY
+}
+
+collect_credentials_from_roots() {
+  local kind path source line reason commands location summary='' manual=0
+  while IFS=$'\t' read -r kind path source line reason; do
+    case "$kind" in
+      MATCH)
+        [[ $line =~ ^[0-9]+$ && -n $path ]] || continue
+        commands=$(credential_check_commands "$path" "$source" "$line")
+        if [[ $source == text ]]; then location="text:$line"; else location="$source; ExtractedTextLine=$line"; fi
+        add_finding MED credentials "Credential content: ${path##*/}" \
+          "Path=$path"$'\n'"Location=$location; Match=$reason; Value=<redacted>" \
+          'Review the indicated location locally; identify the account, privileged consumer and whether the credential is current.' \
+          "$commands" "credential-file:$path"
+        ;;
+      MANUAL)
+        manual=$((manual + 1))
+        if ((manual <= 3)); then
+          add_finding MED credentials 'Credential-themed documents need manual review' \
+            "Path=$path; $reason" \
+            'Inspect this document or vault with an appropriate local reader; no credential content was confirmed.' \
+            "$(credential_check_commands "$path" file 0)" credential:manual-documents
+        fi
+        ;;
+      STATS) summary=$path ;;
+    esac
+  done < <(if have python3; then credential_python_scan "$@"; else credential_fallback_scan "$@"; fi)
+  [[ -n $summary ]] || summary='Reader did not complete; coverage unavailable.'
+  add_section 'Credential hunt coverage (values withheld)' "$summary; manual_documents=$manual"$'\n'"Roots: $*"$'\n''Text/Office/ZIP/gzip checks are on by default; Office/archive readers need Python 3, PDF also needs pdftotext. No extraction, nested archives, OCR or protected-store decoding.'
+  printf '%sCredential hunt: %s; manual_documents=%d%s\n' "$C_GRAY" "$summary" "$manual" "$C_RESET"
+}
+
+collect_secrets_and_user_trails() {
+  local root fs env_names
+  local -a roots=()
+  env_names=$(env 2>/dev/null | cut -d= -f1 | grep -Ei '(^|_)(pass(word)?|passwd|secret|token|api_?key|credential|auth)$' | sort -u || true)
+  add_section 'Credential-like environment variable names (values withheld)' "${env_names:-None found.}"
+  for root in "${HOME:-/nonexistent}" /home /root /opt /srv /var/www /var/backups /etc; do
+    [[ -d $root && ! -L $root ]] || continue
+    if have findmnt; then
+      fs=$(run_limited_quiet findmnt -T "$root" -no FSTYPE || true)
+      case "$fs" in nfs*|cifs|smb*|fuse.sshfs|9p) continue ;; esac
+    fi
+    roots+=("$root")
+  done
+  ((${#roots[@]})) && collect_credentials_from_roots "${roots[@]}"
 }
 
 collect_processes_and_network() {
@@ -1093,8 +1460,10 @@ demo_data() {
   add_finding HIGH capabilities 'Interpreter has cap_setuid' '/opt/lab/python3.11 cap_setuid=ep' \
     'Verify effective/permitted flags and ownership.' \
     $'getcap -v /opt/lab/python3.11\nls -l -- /opt/lab/python3.11'
-  add_finding MED credentials 'Readable application config' '/opt/demo app/config.ini' \
-    'Identify the associated service account.' "sed -n '1,100p' -- $(shell_quote '/opt/demo app/config.ini')"
+  add_finding MED credentials 'Credential content: onboarding.docx' \
+    $'Path=/opt/demo docs/onboarding.docx\nLocation=word/document.xml; ExtractedTextLine=12; Match=literal credential assignment; Value=<redacted>; Synthetic=true' \
+    'Review the indicated document location and identify the associated service account.' \
+    "$(credential_check_commands '/opt/demo docs/onboarding.docx' word/document.xml 12)"
   add_finding LOW context 'Ordinary inventory noise' 'Normal information' 'No action needed.' 'id'
 }
 

@@ -1,4 +1,4 @@
-# LPE-Scope Windows v1.2
+# LPE-Scope Windows v1.3
 
 OSCP形式のWindows LPE調査を、**優先度 → 根拠 → 次の確認コマンド**の順で表示します。Windows PowerShell 5.1以降で動く単一スクリプトです。
 
@@ -14,6 +14,8 @@ OSCP形式のWindows LPE調査を、**優先度 → 根拠 → 次の確認コ�
 ```
 
 引数なしで色・優先度順の上位10件・次の確認コマンドを表示します。赤・橙は先に確認、黄は追加条件の確認、緑は次のコマンド、灰は根拠です。リモートシェルでもANSI色が既定ONです。`NO_COLOR` 環境変数を設定している場合は色を抑止します。
+
+**クレデンシャル探索も引数なしで有効です。** 設定・履歴・文書・バックアップを読み、具体的な値の記載を見つけたら場所・行／archive内のmember・検出理由・確認コマンドを表示します。秘密値はレポートへ保存しません。[形式・探索先・制限の一覧](credentials-ja.md)
 
 ## オプション
 
@@ -44,6 +46,7 @@ OSCP形式のWindows LPE調査を、**優先度 → 根拠 → 次の確認コ�
 - scheduled taskのactionとスクリプト。明示されたWorkingDirectoryから相対パスを解決
 - HKLM/HKCU双方のAlwaysInstallElevated
 - Winlogonのvalue名、unattended/sysprep/web.config、PowerShell history、保存済みWindows logon参照
+- 設定・履歴・文書・ZIP/gzipと平文バックアップの内容。service/taskが実際に参照したapplication directoryも最大30か所追加
 - OS/build・identity・loopback listenerは補助情報
 
 同一service/taskの所見は1件に統合します。現在のtokenで利用できないグループ、通常のAdministrators権限、inherit-only ACEをallow候補から外します。deny-only groupのdeny ACEは考慮し、denyが重なるACL候補は `MED` に下げます。
@@ -51,6 +54,10 @@ OSCP形式のWindows LPE調査を、**優先度 → 根拠 → 次の確認コ�
 属性変更だけ、Deleteだけ、registryのCreateSubKeyだけの権限はコード・設定変更の根拠にしません。未解決の相対taskパスや、現在のユーザー自身が実行するservice/taskだけでも候補を出しません。別の独自service accountや親directoryだけの候補は `MED` にして、実効権限・置換条件・起動条件の確認を残します。
 
 ドライバ・署名、installed software、汎用autorun・machine PATHの一括調査は除外しました。UACが無効、環境変数名がcredential風、local listenerが存在、といった情報だけでもaction候補にはしません。
+
+クレデンシャル探索では、空欄・変数参照・明らかな仮値・サンプル／testファイル・依存ライブラリを除外し、同じファイルを1件にまとめます。従来の「履歴やconfigが存在するだけ」の候補は内容ベースに置き換えました。読めない文書は、名前が認証情報に関係しそうな場合だけ別の手動確認候補へ統合します。
+
+Office/ZIP/gzipは.NETで読み、ファイルを展開しません。PDFは`pdftotext.exe`が存在する場合に先頭20ページを確認します。通常のOffice内容検索にOffice本体やPythonは不要です。`-Mode Full`は探索量の上限を増やすもので、探索の有効化には不要です。JSONの`CredentialHunt`には確認数・検出ファイル数・未確認／制限の情報も入ります。
 
 ## 次のコマンド
 

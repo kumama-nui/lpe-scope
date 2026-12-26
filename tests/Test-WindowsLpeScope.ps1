@@ -66,14 +66,15 @@ try {
     if (@($report.Findings).Count -lt 1) {
         throw 'Demo report contains no prioritized findings.'
     }
-    if ($console -notmatch 'Showing 1/2' -or $console -match '\[2\]\[MED\]') { throw 'Top limit did not produce a compact console.' }
+    if ($console -notmatch 'Showing 1/3' -or $console -match '\[2\]\[MED\]') { throw 'Top limit did not produce a compact console.' }
     if (-not $console.Contains([string][char]27)) { throw 'Default ANSI color was not emitted.' }
     $env:NO_COLOR = '1'
     $plain = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Demo) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $plain.Contains([string][char]27)) { throw 'NO_COLOR was not respected.' }
     $env:NO_COLOR = $null
     if ($console -match '\[01\]' -or $allOutput -match 'Ordinary inventory noise') { throw 'Informational noise leaked into candidates.' }
-    if (@($report.Findings).Count -ne 2) { throw 'Top limit incorrectly truncated the complete report.' }
+    if (@($report.Findings).Count -ne 3) { throw 'Top limit incorrectly truncated the complete report.' }
+    if ($text -notmatch 'Credential content: settings.config.bak') { throw 'Credential demo is missing.' }
     foreach ($finding in $report.Findings) {
         if (@($finding.Commands).Count -eq 0) { throw 'Candidate has no next commands.' }
         foreach ($command in $finding.Commands) {
@@ -94,6 +95,7 @@ try {
 
     & (Join-Path $PSScriptRoot 'Test-WindowsCandidates.ps1')
     & (Join-Path $PSScriptRoot 'Test-WindowsCoverage.ps1')
+    & (Join-Path $PSScriptRoot 'Test-WindowsCredentials.ps1')
     Write-Host 'Windows report, compact view, ANSI, commands, filtering and redaction tests: PASS' -ForegroundColor Green
 }
 finally {

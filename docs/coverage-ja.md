@@ -1,4 +1,4 @@
-# LPEパターンの検出範囲 — v1.2
+# LPEパターンの検出範囲 — v1.3
 
 OSCP形式のローカル権限昇格を対象に、**実行主体・実際の参照先・操作できる権限**を結び付けて候補を出します。引数なしで色・上位10件・次の確認コマンドが有効です。レポートを指定すると全候補を保存します。
 
@@ -19,7 +19,7 @@ OSCP形式のローカル権限昇格を対象に、**実行主体・実際の�
 | SUID / SGID | root SUIDの有用・非標準binary、shadow/disk/sudo等への非標準SGID | 標準SUID一覧を候補にしない。実行可否・nosuid/noexecを確認。binary自身の動作は手動 |
 | capability | setuid/setgid/dac/sys_admin等のeffective/permitted権限 | cap_net_rawのみ、inheritableのみ、nosuid/noexecは除外。binaryの機能と制約を手動確認 |
 | 別mountのSUID/capability | `/` とfindmntで得た対応ローカルfilesystem | ext2/3/4、xfs、btrfs、zfs、f2fs、overlay、tmpfs。ネットワーク・特殊filesystemを追加しない。findmntなしでは`/`のみ |
-| 設定・履歴・鍵 | 読める既知のconfig、history、認証補助ファイル、private-keyヘッダー | 既定は値を伏字。credentialの有効性や別アカウントとの関係は手動。内容検索の拡大は`--full` |
+| 設定・履歴・鍵・文書・backup | 既定で具体的な設定値、履歴の認証引数、認証表、private-keyヘッダー、Office/PDF/ZIP/gzip内の記載を上限付きで検索 | 空欄・変数・仮値・sampleを除外。値は出力せず場所・理由・確認コマンドを表示。reader依存と手動範囲は[詳細](credentials-ja.md) |
 | rootプロセス | 実行中rootプロセスの書込み可能な実行ファイル、引数のcredential風文字列 | 一般的なlistener、OS/kernel/build、単なるプロセス一覧は補助情報 |
 
 ## Windows
@@ -34,8 +34,9 @@ OSCP形式のローカル権限昇格を対象に、**実行主体・実際の�
 | unquoted service path | 空白で区切られる実際のexe候補と、そのfileまたは作成先の権限 | 空白があるだけでは警告しない。先行する既存exeで探索を止める。実際の起動条件は手動 |
 | scheduled task | 別identityのaction、明示script、WorkingDirectoryから解決できる相対script | 自分のHighest taskや未解決の相対名だけでは候補を出さない。disabled/custom accountはMED。taskの最終解決先・triggerは手動 |
 | AlwaysInstallElevated | 現在ユーザーのHKCUとHKLMの両方が1 | 片側だけは除外。設定値の確認コマンドを表示 |
-| autologon / setup config | Winlogon DefaultPasswordのvalue名、unattended/sysprep/web.configの存在 | 値・ファイル内容は自動収集しない。アカウントと機密情報の有無は手動 |
-| 履歴・保存ログオン | 既知のPowerShell履歴と、cmdkeyのDomain logon参照 | 空の履歴・一般的なgeneric browser credentialを候補にしない。再利用可能性は手動 |
+| autologon / setup config | Winlogon DefaultPasswordのvalue名、unattended/sysprep/web.configの内容上の具体値 | Winlogon値は取得しない。file探索は値を出力せず記載箇所を案内。accountとの関係・有効性は手動 |
+| 設定・履歴・文書・backup | 既定でPowerShell等の履歴、設定、Office/PDF/ZIP/gzip、平文メールを内容検索 | 空欄・変数・仮値・sampleを除外。同じfileは統合。reader依存と手動範囲は[詳細](credentials-ja.md) |
+| 保存ログオン | cmdkeyのDomain logon参照 | 一般的なgeneric browser credentialを候補にしない。再利用可能性は手動 |
 
 Windowsのfile ACLはデータ書込み・追記・ACL制御を対象とし、属性変更だけやDeleteだけでは候補にしません。親directoryだけならMEDです。現在tokenのenabled SIDをallow判定に使い、deny-only SIDのdenyも保持します。ACEの一致はeffective accessの完全な証明ではありません。権限の意味はMicrosoftの[service access rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)と[FileSystemRights](https://learn.microsoft.com/en-us/dotnet/api/system.security.accesscontrol.filesystemrights)に基づきます。taskの参照項目は[ExecAction](https://learn.microsoft.com/en-us/windows/win32/taskschd/execaction)を参照してください。
 
@@ -45,7 +46,7 @@ Windowsのfile ACLはデータ書込み・追記・ACL制御を対象とし、�
 - 任意のDLL search-order hijack、Python等のimport、動的に生成するscript、任意のSUID binaryの内部動作。設定上の参照先だけでは完全に判定できません。
 - systemdのdrop-in/overrideの実効結合、複雑なshell式、読み取り権限のないtask・cron、実行中だけ現れる一時ファイル。
 - NFSのno_root_squash、container/group経由、汎用autorun、全ソフト・全driver一覧。これらを試験と無関係とは断定せず、このツールの重点収集から外しています。
-- 全履歴・全backup・全registryの機密値検索、credentialの検証、自動昇格。
+- 無制限の全履歴・全backup検索、全registryの機密値検索、credentialの検証、自動昇格。ファイルの重点検索はv1.3から既定で有効です。
 
 コマンド未導入・権限不足・timeoutで未確認部分が残ります。**検出0件を「LPE経路なし」とは扱わず**、補助情報と上記の手動範囲を確認してください。
 

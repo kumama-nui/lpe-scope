@@ -14,7 +14,7 @@ grep -q $'\033\[' "$test_dir/console"
 ! grep -qE 'DemoSecretValue|Ordinary inventory noise' "$test_dir/report.txt" "$test_dir/report.html"
 grep -q '<redacted>' "$test_dir/report.txt"
 grep -q 'NOPASSWD: /usr/bin/find' "$test_dir/report.txt"
-grep -q 'Readable application config' "$test_dir/report.txt"
+grep -q 'Credential content: onboarding.docx' "$test_dir/report.txt"
 grep -q 'data-filter="HIGH"' "$test_dir/report.html"
 grep -q 'NEXT COMMANDS / Bash' "$test_dir/report.html"
 bash "$script" --demo --no-color --all-findings >"$test_dir/plain"
@@ -49,3 +49,4 @@ collect_suid_and_capabilities
 [[ ${FIND_TITLE[*]} != *passwd* && ${FIND_TITLE[*]} != *ping* ]]
 printf 'Linux compact view, reports, color, quoting, redaction and candidate tests: PASS\n'
 bash "$root/tests/test-linux-coverage.sh"
+bash "$root/tests/test-linux-credentials.sh"

@@ -2,8 +2,12 @@
 
 A compact Linux and Windows LPE reconnaissance helper for OSCP-style labs. Each candidate comes with **priority, evidence, and ready-to-copy next commands**.
 
-## v1.2: broader pattern coverage, compact defaults
+## v1.3: credential hunting on by default
 
+- Both platforms inspect **configs, histories, documents and backups** for concrete credential signals. No hunting flag is required.
+- Findings include the file, line or document/archive member, match type and a manual inspection command. Values are withheld; repeated matches in one file are merged.
+- Empty values, variable references, obvious placeholders, sample/test files, dependency folders and ordinary history entries are suppressed.
+- Office documents, ZIP entries and gzip text are read without extracting files. PDF text uses an installed `pdftotext`; credential-themed documents that cannot be parsed are grouped for manual review.
 - **No display arguments needed:** ANSI colors, top 10 candidates and next commands are enabled by default, including remote shells.
 - Linux follows root cron/run-parts, interpreter scripts, literal working directories, job-specific PATH and writable replacement parents. SUID/capability scans also cover eligible local mounts.
 - Windows checks service-object configuration rights, stopped/manual services, registered ServiceDll paths and wrapper scripts. Task scripts use an explicit working directory when available.
@@ -33,6 +37,8 @@ Windows (Windows PowerShell 5.1+):
 ```
 
 Color is on by default. `NO_COLOR=1`, `--no-color` or `-NoColor` can disable it. Reports are saved only when requested; text/JSON reports contain no ANSI sequences.
+
+Linux uses Python 3 for richer content and document parsing, with basic text checks when Python is unavailable. Windows uses built-in .NET readers for text/Office/ZIP/gzip. PDF text needs `pdftotext` / `pdftotext.exe`; nothing is installed or downloaded automatically. [Credential hunting coverage and limits / 日本語](docs/credentials-ja.md)
 
 | Display | Linux | Windows |
 |---|---|---|
@@ -66,6 +72,8 @@ The selection follows the Linux and Windows privilege-escalation topics in OffSe
 
 **Windows:** current token privileges, services and referenced files/directories, unquoted service paths with a relevant ACL signal, scheduled tasks, installer policy, Winlogon and unattended-file clues, PowerShell history. OS/build and local listeners remain supporting context.
 
+**Credential hunting:** concrete password/key/token assignments, connection strings and URIs, authentication arguments in history, credential tables, private-key headers, DOCX/XLSX/PPTX/ODT/ODS text, PDF text, plaintext mail and configuration backups. Focused roots and time/file/size limits keep the default scan bounded. Opaque or unparsed files are never described as confirmed credentials.
+
 See the [coverage and limitations matrix / 日本語](docs/coverage-ja.md). Static evidence does not resolve arbitrary DLL loads, script imports, effective systemd drop-ins or exact kernel exploit applicability.
 
 Removed from collection: broad driver/signature inventories, installed-software inventories, generic autorun/PATH ACL sweeps, storage/mount inventories, container/socket surveys, network routes/firewall inventories, and kernel-module/hardening dumps. These subjects are not declared universally irrelevant; they are outside this tool's focused scan.
@@ -92,11 +100,14 @@ bash tests/test-linux.sh
 
 Tests use synthetic data: no live target scans. They cover positive and negative cron/PATH/wildcard cases, mount exclusions, service DACLs, exact data rights, task working directories, grouping, default colors, commands, complete reports, escaping and redaction. Windows tests include Windows PowerShell 5.1.
 
+Both platforms also share credential matcher fixtures and test actual Office/ZIP/gzip files, UTF-16, variable/placeholder exclusions, archive limits, XML declaration rejection, filenames containing quotes and withholding values. Linux exercises PDF extraction when its reader is available and verifies isolated Python imports.
+
 ## Guides and references
 
 - [Linux guide / 日本語](docs/linux-ja.md)
 - [Windows guide / 日本語](docs/windows-ja.md)
 - [Pattern coverage and manual checks / 日本語](docs/coverage-ja.md)
+- [Credential hunting / 日本語](docs/credentials-ja.md)
 - [Changes](CHANGELOG.md)
 - Microsoft: [Win32_Service](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-service), [Get-ScheduledTask](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/get-scheduledtask), [AlwaysInstallElevated](https://learn.microsoft.com/en-us/windows/win32/msi/alwaysinstallelevated)
 
