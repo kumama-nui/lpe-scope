@@ -6,7 +6,7 @@ set -uo pipefail
 umask 077
 export LC_ALL=C
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 MODE="quick"
 MAX_ITEMS=80
 COMMAND_TIMEOUT=6
@@ -16,7 +16,8 @@ QUIET=1
 DETAILS=0
 TOP=10
 ALL_FINDINGS=0
-COLOR_MODE=auto
+COLOR_MODE=always
+[[ -n ${NO_COLOR:-} ]] && COLOR_MODE=never
 DEMO=0
 REVEAL_SECRETS=0
 TEXT_REPORT=""
@@ -36,6 +37,7 @@ declare -a FIND_NEXT=()
 declare -a FIND_COMMANDS=()
 declare -a PHASE_TIMINGS=()
 declare -A FINDING_KEYS=()
+declare -A FINDING_GROUPS=()
 
 usage() {
   cat <<'EOF'
@@ -57,7 +59,7 @@ Options:
   --details             Print supporting evidence (default: compact candidates)
   --top N               Show the first N candidates (default: 10)
   --all-findings         Show every candidate in the terminal
-  --color auto|always|never  Force ANSI color for remote/non-TTY shells
+  --color auto|always|never  ANSI color is enabled by default, including remote shells
   --demo                Synthetic output only; no host enumeration
   -h, --help            Show help
   -V, --version         Show version
@@ -286,7 +288,7 @@ path_check_commands() {
 }
 
 add_finding() {
-  local sev=$1 cat=$2 title=$3 evidence=$4 next=$5 commands=${6:-} key
+  local sev=$1 cat=$2 title=$3 evidence=$4 next=$5 commands=${6:-} group_key=${7:-} key index
   # Informational inventories never enter the action queue.
   [[ $sev == LOW || -z $commands ]] && return 0
   evidence=$(redact_text "$evidence")
@@ -295,6 +297,13 @@ add_finding() {
   key="$sev|$cat|$title|$evidence"
   [[ -n ${FINDING_KEYS[$key]+x} ]] && return
   FINDING_KEYS[$key]=1
+  if [[ -n $group_key && -n ${FINDING_GROUPS[$group_key]+x} ]]; then
+    index=${FINDING_GROUPS[$group_key]}
+    FIND_EVIDENCE[$index]+=$'\n'"$evidence"
+    FIND_COMMANDS[$index]=$(printf '%s\n%s\n' "${FIND_COMMANDS[$index]}" "$commands" | awk '!seen[$0]++')
+    return 0
+  fi
+  [[ -n $group_key ]] && FINDING_GROUPS[$group_key]=${#FIND_SEV[@]}
   FIND_SEV+=("$sev")
   FIND_CAT+=("$cat")
   FIND_TITLE+=("$title")
@@ -333,55 +342,63 @@ gtfo_url_for() {
   printf 'https://gtfobins.github.io/gtfobins/%s/' "$name"
 }
 
+analyze_sudo_policy() {
+  local output=$1 rules rule current caller_uid runas commands='' evidence='' severity=MED root_rule=0
+  current=$(id -un 2>/dev/null || printf unknown)
+  caller_uid=$(id -u)
+  while IFS= read -r rule; do
+    [[ $rule =~ ^[[:space:]]*\(([^\)]*)\)(.*)$ ]] || continue
+    runas=${BASH_REMATCH[1]}; commands=${BASH_REMATCH[2]}
+    runas=${runas%%:*}; runas=${runas//[[:space:]]/}
+    [[ $runas == "$current" || $runas == "#$caller_uid" ]] && continue
+    [[ $commands =~ ^[[:space:]]*! && $commands != *,* ]] && continue
+    if grep -Eq '^[[:space:]]*(NOPASSWD:|PASSWD:)?[[:space:]]*/(usr/)?bin/(true|false|id|whoami|uptime)[[:space:]]*$' <<<"$commands" && ! grep -Eq 'env_keep.*LD_(PRELOAD|LIBRARY_PATH)|SETENV:' <<<"$output"; then continue; fi
+    evidence+="${evidence:+$'\n'}$rule"
+    if [[ ,$runas, == *,root,* || ,$runas, == *,ALL,* || ,$runas, == *,\#0,* ]]; then
+      root_rule=1
+      if grep -Eq '(^|[[:space:]:,])ALL([[:space:],]|$)|/(ash|awk|bash|busybox|cp|dash|env|find|less|nano|node|perl|php|python[0-9.]*|ruby[0-9.]*|sed|sh|tar|tee|vi|vim)([[:space:],]|$)' <<<"$commands"; then severity=HIGH; fi
+    fi
+  done < <(grep -E '^[[:space:]]*\(' <<<"$output")
+  if [[ -n $evidence ]]; then
+    if ((root_rule)) && grep -Eq 'env_keep.*LD_(PRELOAD|LIBRARY_PATH)|SETENV:' <<<"$output"; then
+      evidence+=$'\n'"$(grep -E 'env_keep.*LD_(PRELOAD|LIBRARY_PATH)|SETENV:' <<<"$output")"
+    fi
+    add_finding "$severity" sudo 'Sudo rules worth checking' "$evidence" \
+      'Check the RunAs identity, argument restrictions, SETENV and preserved loader variables.' \
+      $'sudo -n -ll\nsudo --version' sudo:policy
+  elif grep -qi 'password.*required' <<<"$output"; then
+    add_finding MED sudo 'Sudo policy requires authentication' \
+      'The non-interactive query could not determine allowed commands.' \
+      'If you have the current user password, inspect the policy interactively.' 'sudo -l' sudo:policy
+  fi
+}
+
 collect_identity() {
-  local body os user groups shell home sudo_out group risk path_body entry idx mode
-  user=$(id -un 2>/dev/null || printf 'unknown')
+  local body os user groups shell user_home sudo_out path_body entry idx=0 mode
+  user=$(id -un 2>/dev/null || printf unknown)
   groups=$(id -nG 2>/dev/null || true)
-  shell=${SHELL:-$(getent passwd "$(id -u)" 2>/dev/null | awk -F: '{print $7}')}
-  home=${HOME:-$(getent passwd "$(id -u)" 2>/dev/null | awk -F: '{print $6}')}
+  shell=${SHELL:-unknown}
+  user_home=${HOME:-unknown}
   os=$(awk -F= '/^(PRETTY_NAME|NAME|VERSION|ID|ID_LIKE)=/{print}' /etc/os-release 2>/dev/null || true)
   body="$(id 2>&1)
-hostname: $(hostname 2>/dev/null || printf 'unknown')
-shell: ${shell:-unknown}
-home: ${home:-unknown}
+hostname: $(hostname 2>/dev/null || printf unknown)
+shell: $shell
+home: $user_home
 $os"
-  add_section "Identity and operating system" "$body"
-
-  if [[ $(id -u 2>/dev/null || printf '1') == 0 ]]; then
-    add_finding LOW context "Scan is running as root" \
-      "uid=0 makes writable-file checks reflect root access, not an unprivileged foothold." \
-      "Re-run from the intended low-privilege shell for meaningful LPE results."
-  fi
-
+  add_section 'Identity and operating system' "$body"
   if have sudo; then
     sudo_out=$(run_limited sudo -n -l || true)
-    [[ -n $sudo_out ]] || sudo_out="sudo -n -l returned no policy output (password may be required)."
-    add_section "Non-interactive sudo policy" "$(redact_text "$sudo_out")"
-    if grep -qi 'NOPASSWD' <<<"$sudo_out" || grep -Eq '^[[:space:]]*\([^)]*\).*(ALL|/)' <<<"$sudo_out"; then
-      add_finding HIGH sudo "Sudo rules worth checking" \
-        "$(limit_text "$(grep -E '^[[:space:]]*\(|NOPASSWD|SETENV' <<<"$sudo_out")")" \
-        "Check RunAs, exact arguments, SETENV and the allowed binary's GTFOBins behavior." \
-        $'sudo -n -ll\nid'
-    elif grep -qi 'password.*required' <<<"$sudo_out"; then
-      add_finding MED sudo "Sudo policy requires authentication" \
-        'The non-interactive policy query could not determine allowed commands.' \
-        'If you have the current user password, list the policy interactively.' \
-        'sudo -l'
-    fi
-  else
-    add_section "Non-interactive sudo policy" "sudo is not installed or not present in PATH."
+    add_section 'Non-interactive sudo policy' "${sudo_out:-No policy output returned.}"
+    analyze_sudo_policy "$sudo_out"
   fi
-
   path_body="PATH=${PATH:-<unset>}"
-  idx=0
-  IFS=':' read -r -a _path_entries <<<"${PATH:-}"
+  IFS=: read -r -a _path_entries <<<"${PATH:-}"
   for entry in "${_path_entries[@]}"; do
-    idx=$((idx + 1))
-    [[ -n $entry ]] || entry="."
-    mode=$(file_meta "$entry" 2>/dev/null || printf 'missing')
+    idx=$((idx + 1)); [[ -n $entry ]] || entry=.
+    mode=$(file_meta "$entry" 2>/dev/null || printf missing)
     path_body+=$'\n'"[$idx] $mode"
   done
-  add_section "PATH trust chain" "$path_body"
+  add_section 'User PATH context (not a privileged-consumer claim)' "$path_body"
 }
 
 collect_kernel() {
@@ -404,7 +421,7 @@ compiler architecture: $(getconf LONG_BIT 2>/dev/null || true) bit"
 }
 
 collect_critical_permissions() {
-  local paths path body="" meta writable_roots="" depth root world_dirs="" commands="" perms owner shown=0
+  local paths path body="" meta signal writable_roots="" depth root world_dirs="" commands="" perms owner shown=0
   local writable_tmp="${RUN_LOG}.writable" world_tmp="${RUN_LOG}.world" writable_pid world_pid
   local -a scan_roots=() world_roots=()
   paths="/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/crontab /etc/ld.so.preload"
@@ -412,9 +429,10 @@ collect_critical_permissions() {
     [[ -e $path ]] || continue
     meta=$(file_meta "$path")
     body+="${body:+$'\n'}$meta"
-    if [[ -w $path && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
+    signal=$(path_control_signal "$path") || signal=''
+    if [[ -n $signal ]]; then
       add_finding CRIT permissions "Critical system file is writable: $path" \
-        "$meta" \
+        "$signal" \
         "Confirm file and ancestor permissions, ownership, and the privileged consumer." \
         "$(path_check_commands "$path")"
     fi
@@ -472,112 +490,250 @@ collect_critical_permissions() {
 
 }
 
+path_is_writable() { [[ -w $1 ]]; }
+path_is_searchable() { [[ -x $1 ]]; }
+
+path_control_signal() {
+  local path=$1 parent direct_parent uid owner dir_owner
+  uid=$(id -u)
+  [[ $uid != 0 && $path == /* ]] || return 1
+  if [[ -f $path ]] && path_is_writable "$path"; then
+    printf 'Writable artifact: %s\n' "$(file_meta "$path")"
+    return 0
+  fi
+  direct_parent=$(dirname -- "$path")
+  parent=$direct_parent
+  while [[ ! -d $parent && $parent != / ]]; do parent=$(dirname -- "$parent"); done
+  path_is_writable "$parent" && path_is_searchable "$parent" || return 1
+  if [[ -k $parent && ( -e $path || -L $path ) ]]; then
+    owner=$(stat -c %u -- "$path" 2>/dev/null || true)
+    dir_owner=$(stat -c %u -- "$parent" 2>/dev/null || true)
+    [[ $uid == "$owner" || $uid == "$dir_owner" ]] || return 1
+  fi
+  printf 'Artifact=%s\nWritable creation/replacement parent: %s\n' "$path" "$(file_meta "$parent")"
+}
+
+command_tokens() {
+  # A small lexer, not an evaluator: quotes and backslashes are data only.
+  printf '%s\n' "$1" | awk '
+    function emit() { if(length(token)) print token; token="" }
+    { token=""; quote=""; escaped=0
+      for(i=1;i<=length($0);i++) {
+        c=substr($0,i,1)
+        if(escaped) { token=token c; escaped=0; continue }
+        if(c=="\\" && quote!="\047") { escaped=1; continue }
+        if(quote!="") { if(c==quote) quote=""; else token=token c; continue }
+        if(c=="\042" || c=="\047") { quote=c; continue }
+        if(c=="#" && token=="") break
+        if(c ~ /[ \t]/) { emit(); continue }
+        if(c ~ /[;|&]/) { emit(); print ";"; continue }
+        token=token c
+      }
+      emit()
+    }'
+}
+
+add_root_artifact() {
+  local path=$1 context=$2 definition=$3 signal commands
+  [[ $path == /* ]] || return 0
+  signal=$(path_control_signal "$path") || return 0
+  commands="$(path_check_commands "$path")"$'\n'"sed -n '1,120p' -- $(shell_quote "$definition")"
+  if [[ $definition == *.service ]]; then
+    commands+=$'\n'"systemctl cat -- $(shell_quote "${definition##*/}")"$'\n'"systemctl show --property=User,Group,DynamicUser,FragmentPath,DropInPaths,ExecStart,ActiveState,UnitFileState -- $(shell_quote "${definition##*/}")"
+  fi
+  add_finding HIGH scheduled "Privileged job artifact can be changed: $path" \
+    "$context"$'\n'"$signal" \
+    'Confirm the effective job user, consumed path, parent permissions and trigger.' "$commands" "artifact:$path"
+}
+
+inspect_wildcard_script() {
+  local path=$1 context=$2 body line cwd='' token previous='' hit size
+  [[ -f $path && -r $path ]] || return 0
+  size=$(stat -Lc %s -- "$path" 2>/dev/null || printf 0)
+  ((size > 0 && size <= 131072)) || return 0
+  [[ $path =~ \.(sh|bash)$ || $(head -c 2 -- "$path") == '#!' ]] || return 0
+  body=$(sed -n '1,160p' -- "$path")
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    while IFS= read -r token; do
+      if [[ $previous == cd && $token == /* ]]; then cwd=$token; fi
+      previous=$token
+    done < <(command_tokens "$line")
+    [[ -d $cwd ]] && path_is_writable "$cwd" && path_is_searchable "$cwd" || continue
+    if grep -Eq '(^[[:space:]]*|[;&|][[:space:]]*)(/(usr/)?bin/)?(tar|chown|chmod)[[:space:]].*[[:space:]]\*([[:space:]]|$)' <<<"$line" && ! grep -Eq '[[:space:]]--[[:space:]].*\*' <<<"$line"; then
+      add_finding MED scheduled "Root job uses an unguarded wildcard in a writable directory" \
+        "$context"$'\n'"Script=$path; WorkingDirectory=$cwd"$'\n'"$(redact_text "$line")" \
+        'Check the exact command, literal working directory, option parsing and schedule.' \
+        "sed -n '1,160p' -- $(shell_quote "$path")"$'\n'"$(path_check_commands "$cwd")" "wildcard:$path"
+      return
+    fi
+  done <<<"$body"
+}
+
+inspect_root_command() {
+  local command=$1 context=$2 definition=$3 job_path=${4:-/usr/bin:/bin}
+  local token program='' first=1 entry candidate item signal cwd='' expects_script=0
+  local -a entries=()
+  while IFS= read -r token; do
+    if [[ $token == ';' ]]; then first=1; program=''; expects_script=0; continue; fi
+    if ((first)); then
+      if [[ $token =~ ^PATH=(/.*)$ ]]; then job_path=${BASH_REMATCH[1]}; continue; fi
+      [[ $token =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && continue
+      first=0; program=${token##*/}
+      case "$program" in cd|test|'['|echo|printf|export|read|true|false) continue ;; esac
+      case "$program" in sh|bash|dash|python*|perl*|ruby*|php) expects_script=1 ;; esac
+      if [[ $token == ./* && -n $cwd ]]; then token="$cwd/${token#./}"; fi
+      if [[ $token == /* ]]; then
+        add_root_artifact "$token" "$context" "$definition"
+        inspect_wildcard_script "$token" "$context"
+      elif [[ $token =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        IFS=: read -r -a entries <<<"$job_path"
+        for entry in "${entries[@]}"; do
+          [[ $entry == /* ]] || continue
+          candidate="$entry/$token"
+          signal=$(path_control_signal "$candidate") || signal=''
+          if [[ -n $signal ]]; then
+            add_finding MED scheduled "Root job resolves a command through a controllable PATH entry" \
+              "$context"$'\n'"Command=$token; JobPATH=$job_path"$'\n'"$signal" \
+              'Check the cron PATH and whether this candidate is reached before a protected executable.' \
+              "sed -n '1,120p' -- $(shell_quote "$definition")"$'\n'"$(path_check_commands "$candidate")" "job-path:$definition:$token"
+            break
+          fi
+          [[ -f $candidate && -x $candidate ]] && break
+        done
+      fi
+      continue
+    fi
+    if [[ $program == cd && $token == /* ]]; then cwd=$token; continue; fi
+    if ((expects_script)) && [[ $token == -c || $token == -m || $token == -e || $token == --eval || $token == --command ]]; then expects_script=0; continue; fi
+    if ((expects_script)) && [[ $token == /* || ( $token == ./* && -n $cwd ) ]]; then
+      [[ $token == ./* ]] && token="$cwd/${token#./}"
+      add_root_artifact "$token" "$context" "$definition"
+      inspect_wildcard_script "$token" "$context"
+      expects_script=0
+      continue
+    fi
+    if ((expects_script)) && [[ $token != -* ]]; then expects_script=0; fi
+    if [[ $program =~ ^(nice|ionice|env)$ && $token == run-parts ]]; then program=run-parts; continue; fi
+    if [[ $program == run-parts && -d $token && $token == /* ]]; then
+      # Only executable, valid run-parts names in a root-referenced directory.
+      for item in "$token"/*; do
+        [[ -f $item && -x $item && ${item##*/} =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        add_root_artifact "$item" "$context; run-parts=$token" "$definition"
+        inspect_wildcard_script "$item" "$context"
+      done
+    elif [[ $token == /* ]]; then
+      case "$program" in
+        env|nice|ionice|flock)
+          [[ $token =~ \.(sh|bash|py|pl|rb|php)$ ]] || continue
+          add_root_artifact "$token" "$context" "$definition"
+          inspect_wildcard_script "$token" "$context"
+          ;;
+      esac
+    fi
+  done < <(command_tokens "$command")
+}
+
+root_cron_commands() {
+  local file=$1 kind=${2:-system} with_path=${3:-0}
+  awk -v kind="$kind" -v with_path="$with_path" '
+    BEGIN { path="/usr/bin:/bin" }
+    /^[ \t]*PATH[ \t]*=/ {
+      path=$0; sub(/^[ \t]*PATH[ \t]*=[ \t]*/,"",path)
+      sub(/^[\042\047]/,"",path); sub(/[\042\047][ \t]*$/,"",path)
+      next
+    }
+    /^[ \t]*(#|$)/ || /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/ { next }
+    {
+      if(kind=="anacron") n=3
+      else if(kind=="spool") n=($1 ~ /^@/ ? 1 : 5)
+      else { n=($1 ~ /^@/ ? 2 : 6); if($n!="root") next }
+      line=$0
+      for(i=0;i<n;i++) sub(/^[ \t]*[^ \t]+[ \t]+/,"",line)
+      if(with_path) printf "%s\t%s\n",path,line; else print line
+    }' "$file" 2>/dev/null
+}
+
 collect_scheduled_tasks() {
-  local cron_body="" cron_files="" file path cron_writable="" referenced="" timers="" units="" unit_exec="" unit_line=""
-  local canonical cron_commands="" ref_commands="" unit_commands=""
+  local file path command job_path kind context body='' canonical unit_user exec_line
   local -a systemd_roots=()
   declare -A seen_systemd_roots=()
   for file in /etc/crontab /etc/anacrontab /etc/cron.d/* /var/spool/cron/crontabs/root /var/spool/cron/root; do
-    [[ -f $file ]] || continue
-    cron_files+="${cron_files:+$'\n'}$file"
-    if [[ -r $file ]]; then
-      cron_body+="${cron_body:+$'\n\n'}--- $file ---"$'\n'
-      cron_body+=$(grep -Ev '^[[:space:]]*(#|$)' -- "$file" 2>/dev/null || true)
-    fi
-    if [[ -w $file && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-      cron_writable+="${cron_writable:+$'\n'}$(file_meta "$file")"
-      cron_commands+="${cron_commands:+$'\n'}$(path_check_commands "$file")"$'\n'"sed -n '1,100p' -- $(shell_quote "$file")"
-    fi
+    [[ -f $file && -r $file ]] || continue
+    [[ $file == /etc/cron.d/* && ! ${file##*/} =~ ^[A-Za-z0-9_-]+$ ]] && continue
+    kind=system
+    [[ $file == /etc/anacrontab ]] && kind=anacron
+    [[ $file == /var/spool/cron/* ]] && kind=spool
+    body+="${body:+$'\n'}--- $file ---"$'\n'"$(grep -Ev '^[[:space:]]*(#|$)' -- "$file")"
+    add_root_artifact "$file" "System cron definition=$file" "$file"
+    while IFS=$'\t' read -r job_path command; do
+      [[ -n $command ]] || continue
+      inspect_root_command "$command" "Root cron=$file" "$file" "${job_path:-/usr/bin:/bin}"
+    done < <(root_cron_commands "$file" "$kind" 1)
   done
-  add_section "Cron jobs" "${cron_body:-No readable system cron entries found.}"
-  if [[ -n $cron_writable ]]; then
-    add_finding CRIT cron "System cron definition is writable" \
-      "$cron_writable" \
-      "Check the execution user and schedule in this exact cron definition." \
-      "$cron_commands"
-  fi
-
-  if [[ -n $cron_files ]]; then
-    while IFS= read -r path; do
-      path=${path%%[\"\'\;\,\)]*}
-      [[ -e $path ]] || continue
-      if [[ -w $path && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-        referenced+="${referenced:+$'\n'}$(file_meta "$path")"
-        ref_commands+="${ref_commands:+$'\n'}$(path_check_commands "$path")"
-      fi
-    done < <(while IFS= read -r file; do grep -hEo '/[^[:space:]|&]+' -- "$file" 2>/dev/null; done <<<"$cron_files" | sort -u)
-  fi
-  if [[ -n $referenced ]]; then
-    add_finding HIGH cron "Cron-referenced path is writable" \
-      "$(limit_text "$referenced")" \
-      "Confirm the entry runs as root and whether this path is executed or sourced." \
-      "$ref_commands"$'\n'"grep -R -n -v -E '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d 2>/dev/null"
-  fi
-
+  add_section 'Root cron consumers' "${body:-No readable root cron entries.}"
   if have systemctl; then
-    timers=$(run_limited systemctl list-timers --all --no-pager 2>&1 || true)
-    add_section "Systemd timers" "${timers:-systemctl returned no timer data.}"
+    add_section 'Systemd timers' "$(run_limited systemctl list-timers --all --no-pager || true)"
   fi
-
   for path in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
     [[ -d $path ]] || continue
     canonical=$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")
     [[ -n ${seen_systemd_roots[$canonical]+x} ]] && continue
-    seen_systemd_roots[$canonical]=1
-    systemd_roots+=("$canonical")
+    seen_systemd_roots[$canonical]=1; systemd_roots+=("$canonical")
   done
-  if ((${#systemd_roots[@]})); then
-    units=$(run_limited_quiet find "${systemd_roots[@]}" -xdev -type f -writable -printf '%M %u:%g %p\n' || true)
-    while IFS= read -r unit_line; do
-      file=${unit_line%%:*}
-      unit_exec=${unit_line#*:}
-      unit_exec=${unit_exec#*=}
-      unit_exec=${unit_exec#-}
-      unit_exec=${unit_exec#@}
-      unit_exec=${unit_exec#\!}
-      unit_exec=${unit_exec#\!}
-      unit_exec=${unit_exec%%[[:space:]]*}
-      [[ $unit_exec == /* && -e $unit_exec ]] || continue
-      if [[ -w $unit_exec && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-        add_finding HIGH systemd "Systemd Exec path is writable: $unit_exec" \
-          "unit: $file"$'\n'"$(file_meta "$unit_exec")" \
-          "Confirm User, ExecStart, activation conditions, and the exact executable." \
-          "systemctl show -p User -p ExecStart -p ActiveState -p TriggeredBy -- $(shell_quote "${file##*/}")"$'\n'"$(path_check_commands "$unit_exec")"
-      fi
-    done < <(run_limited_quiet grep -RHE --include='*.service' --include='*.timer' '^Exec(Start|StartPre|StartPost)=' "${systemd_roots[@]}" || true)
-  fi
-  units=$(printf '%s\n' "$units" | sed '/^[[:space:]]*$/d' | sort -u)
-  add_section "Writable systemd unit files" "${units:-None found.}"
-  if [[ -n $units && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-    while read -r _ _ path; do
-      [[ -n $path ]] || continue
-      unit_commands+="${unit_commands:+$'\n'}systemctl cat -- $(shell_quote "${path##*/}")"
-    done <<<"$units"
-    add_finding HIGH systemd "System unit file is writable" \
-      "$(limit_text "$units")" \
-      "Check the unit's User and execution path, plus boot/timer activation." \
-      "$unit_commands"
-  fi
-
-  local cron_log=""
-  for file in /var/log/syslog /var/log/cron /var/log/cron.log; do
+  ((${#systemd_roots[@]})) || return 0
+  while IFS= read -r -d '' file; do
     [[ -r $file ]] || continue
-    cron_log+=$(grep -Ei 'CRON|CMD \(' "$file" 2>/dev/null | tail -n 30 || true)
-    cron_log+=$'\n'
-  done
-  [[ -n ${cron_log//[[:space:]]/} ]] && add_section "Recent cron log evidence" "$cron_log"
+    add_root_artifact "$file" "System service unit=$file" "$file"
+    unit_user=$(sed -nE 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*//p' "$file" | tail -n 1)
+    [[ -z $unit_user || $unit_user == root || $unit_user == 0 ]] || continue
+    grep -Eqi '^[[:space:]]*DynamicUser[[:space:]]*=[[:space:]]*(yes|true|1)' "$file" && continue
+    while IFS= read -r exec_line; do
+      command=${exec_line#*=}
+      command=${command#-}; command=${command#@}; command=${command#+}; command=${command#\!}; command=${command#\!}
+      inspect_root_command "$command" "Configured root systemd unit=$file; confirm effective drop-ins with systemctl cat" "$file"
+    done < <(grep -E '^[[:space:]]*Exec(Start|StartPre|StartPost)[[:space:]]*=' -- "$file")
+  done < <(run_limited_quiet find "${systemd_roots[@]}" -xdev -type f -name '*.service' -print0 || true)
+}
+
+path_is_executable() { [[ -x $1 ]]; }
+
+privilege_scan_roots() {
+  local target fs options
+  printf '/\n'
+  have findmnt || return 0
+  while read -r target fs options; do
+    [[ $target == /* && $target != / ]] || continue
+    case "$target" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*) continue ;; esac
+    case "$fs" in ext2|ext3|ext4|xfs|btrfs|zfs|f2fs|overlay|tmpfs) ;; *) continue ;; esac
+    [[ ,$options, == *,nosuid,* || ,$options, == *,noexec,* ]] && continue
+    # findmnt escapes whitespace; decode it as data, never as shell syntax.
+    printf '%b\n' "$target"
+  done < <(run_limited_quiet findmnt -rn -o TARGET,FSTYPE,OPTIONS || true)
+}
+
+privilege_bits_active() {
+  local path=$1 options
+  path_is_executable "$path" || return 1
+  if have findmnt; then
+    options=$(run_limited_quiet findmnt -T "$path" -no OPTIONS || true)
+    [[ ,$options, == *,nosuid,* || ,$options, == *,noexec,* ]] && return 1
+  fi
+  return 0
 }
 
 collect_suid_and_capabilities() {
   local suid_data path base odd="" high_bins="" cap_data="" cap_line="" perms owner lookup odd_commands="" count=0
   local suid_tmp="${RUN_LOG}.suid" cap_tmp="${RUN_LOG}.cap" suid_pid cap_pid
+  local -a scan_roots=()
+  mapfile -t scan_roots < <(privilege_scan_roots | sort -u)
   local dangerous_suid="ash awk bash busybox cp dash env find less lua more nano nmap node perl php python python3 ruby sed sh tar tee vi vim"
   local standard_suid="chfn chsh fusermount fusermount3 gpasswd mount newgrp passwd pkexec polkit-agent-helper-1 pppd su sudo umount unix_chkpwd ssh-keysign dbus-daemon-launch-helper"
 
   if have getcap; then
-    run_limited_quiet find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -printf '%M\t%u:%g\t%p\n' >"$suid_tmp" &
+    run_limited_quiet find "${scan_roots[@]}" -xdev -type f \( -perm -4000 -o -perm -2000 \) -printf '%M\t%u:%g\t%p\n' >"$suid_tmp" &
     suid_pid=$!
-    run_limited_quiet getcap -r / >"$cap_tmp" &
+    run_limited_quiet find "${scan_roots[@]}" -xdev -type f -exec getcap '{}' + >"$cap_tmp" &
     cap_pid=$!
     wait "$suid_pid" 2>/dev/null || true
     wait "$cap_pid" 2>/dev/null || true
@@ -585,13 +741,22 @@ collect_suid_and_capabilities() {
     cap_data=$(<"$cap_tmp")
     rm -f -- "$suid_tmp" "$cap_tmp"
   else
-    suid_data=$(run_limited_quiet find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -printf '%M\t%u:%g\t%p\n' || true)
+    suid_data=$(run_limited_quiet find "${scan_roots[@]}" -xdev -type f \( -perm -4000 -o -perm -2000 \) -printf '%M\t%u:%g\t%p\n' || true)
   fi
   suid_data=$(printf '%s\n' "$suid_data" | sort)
   add_section "SUID and SGID inventory" "${suid_data:-No entries found, or the scan timed out.}"
 
   while IFS=$'\t' read -r perms owner path; do
-    [[ -n $path && $owner == root:* && ${perms:3:1} =~ [sS] ]] || continue
+    [[ -n $path ]] || continue
+    privilege_bits_active "$path" || continue
+    if [[ ! ( $owner == root:* && ${perms:3:1} =~ [sS] ) ]]; then
+      if [[ ${perms:6:1} =~ [sS] && $owner =~ :(shadow|disk|sudo)$ && ${path##*/} != unix_chkpwd ]]; then
+        add_finding MED sgid "Unusual executable grants a sensitive group: $path" "$(file_meta "$path")" \
+          'Check the effective group and the executable behavior; SGID alone does not grant root.' \
+          "$(path_check_commands "$path")"$'\n''id'
+      fi
+      continue
+    fi
     base=${path##*/}
     lookup=$base
     case "$base" in python[0-9]*) lookup=python ;; perl[0-9]*) lookup=perl ;; ruby[0-9]*) lookup=ruby ;; esac
@@ -618,9 +783,10 @@ collect_suid_and_capabilities() {
     add_section "File capabilities" "${cap_data:-No file capabilities found, or getcap could not scan.}"
     while IFS= read -r cap_line; do
       [[ -n $cap_line ]] || continue
-      if grep -Eqi 'cap_(setuid|setgid|dac_override|dac_read_search|sys_admin|sys_module|sys_ptrace|chown|fowner)' <<<"$cap_line"; then
-        path=${cap_line% cap_*}
+      if grep -Eqi '(^|[[:space:]])(cap_[a-z0-9_]+,)*cap_(setuid|setgid|dac_override|dac_read_search|sys_admin|sys_module|sys_ptrace|chown|fowner)(,cap_[a-z0-9_]+)*[=+][eip]*[ep][eip]*([[:space:]]|$)' <<<"$cap_line"; then
+        path=${cap_line%% cap_*}
         path=${path% =}
+        privilege_bits_active "$path" || continue
         base=${path##*/}
         add_finding HIGH capabilities "Dangerous Linux capability on $base" \
           "$cap_line" \

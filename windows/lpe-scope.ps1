@@ -33,7 +33,7 @@ param(
 
     [switch]$NoColor,
     [ValidateSet('Auto', 'Always', 'Never')]
-    [string]$Color = 'Auto',
+    [string]$Color = 'Always',
     [ValidateRange(1, 1000)]
     [int]$Top = 10,
     [switch]$Details,
@@ -46,7 +46,8 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:ToolVersion = '1.1.0'
+$script:ToolVersion = '1.2.0'
+if (-not $PSBoundParameters.ContainsKey('Color') -and $env:NO_COLOR) { $Color = 'Never' }
 if ($Version) {
     Write-Output "LPE-Scope Windows $($script:ToolVersion)"
     return
@@ -73,6 +74,7 @@ $script:SuppressedFindings = 0
 $script:AclCache = @{}
 $script:CurrentSidSet = @{}
 $script:DenySidSet = @{}
+$script:IdentityNames = @()
 $script:Stats = [ordered]@{
     ChecksRun          = 0
     NetworkRequests    = 0
@@ -281,6 +283,7 @@ function Collect-SystemAndToken {
         [pscustomobject]$metadata
     }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $script:IdentityNames = @($identity.Name, $identity.User.Value, ".\$env:USERNAME", "$env:COMPUTERNAME\$env:USERNAME")
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
     $sids = New-Object 'System.Collections.Generic.List[string]'
     if ($identity.User) {
@@ -370,7 +373,16 @@ function Test-SafeLocalPath {
     if ($Path -notmatch '^[A-Za-z]:\\') { return $false }
     try {
         $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($Path))
-        return ($drive.DriveType -eq [IO.DriveType]::Fixed)
+        if ($drive.DriveType -ne [IO.DriveType]::Fixed) { return $false }
+        $full = [IO.Path]::GetFullPath($Path)
+        $cursor = [IO.Path]::GetPathRoot($full)
+        foreach ($part in @($full.Substring($cursor.Length) -split '\\' | Where-Object { $_ })) {
+            $cursor = Join-Path $cursor $part
+            $item = Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+            if ($null -eq $item) { break }
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        }
+        return $true
     }
     catch { return $false }
 }
@@ -408,6 +420,7 @@ function Get-AclSignal {
     }
     $allow = New-Object 'System.Collections.Generic.List[string]'
     $deny = New-Object 'System.Collections.Generic.List[string]'
+    $allowMask = 0L; $denyMask = 0L
     foreach ($rule in @($acl.Access)) {
         try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
         catch { $sid = [string]$rule.IdentityReference }
@@ -415,17 +428,21 @@ function Get-AclSignal {
         if ($isDeny) { if (-not $script:DenySidSet.ContainsKey($sid)) { continue } }
         elseif (-not $script:CurrentSidSet.ContainsKey($sid)) { continue }
         if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
-        $rights = if ($Kind -eq 'Registry') { [string]$rule.RegistryRights } else { [string]$rule.FileSystemRights }
-        if ($rights -notmatch '(?i)Write|Modify|FullControl|Delete|Create|Append|ChangePermissions|TakeOwnership|SetValue') { continue }
+        $rights = if ($Kind -eq 'Registry') { $rule.RegistryRights } else { $rule.FileSystemRights }
+        # Data/control rights only. WriteAttributes and WriteExtendedAttributes are not code modification.
+        $mask = if ($Kind -eq 'Registry') { 0xC0002 } else { 0xC0006 }
+        if (([long]$rights -band $mask) -eq 0) { continue }
         $line = "Sid=$sid Type=$($rule.AccessControlType) Rights=$rights Inherited=$($rule.IsInherited)"
-        if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) { [void]$deny.Add($line) }
-        else { [void]$allow.Add($line) }
+        if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) { [void]$deny.Add($line); $denyMask = $denyMask -bor [long]$rights }
+        else { [void]$allow.Add($line); $allowMask = $allowMask -bor [long]$rights }
     }
     $signal = [pscustomobject][ordered]@{
         Path  = $Path
         Owner = [string]$acl.Owner
         Allow = $allow.ToArray()
         Deny  = $deny.ToArray()
+        AllowMask = $allowMask
+        DenyMask = $denyMask
         State = 'acl_signal_only_effective_access_not_proven'
     }
     $script:AclCache[$key] = $signal
@@ -491,75 +508,145 @@ function Test-PrivilegedServiceAccount {
     return ($Account -match '^(?i)(LocalSystem|\.\\LocalSystem|NT AUTHORITY\\SYSTEM|LocalService|NT AUTHORITY\\LocalService|NetworkService|NT AUTHORITY\\NetworkService)$')
 }
 
+function ConvertFrom-ServiceSddl {
+    param([string]$Sddl)
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Sddl)
+    $allow = @(); $deny = @()
+    if ($null -eq $descriptor.DiscretionaryAcl) {
+        $allow = @('Null service DACL: unrestricted service-object access')
+    }
+    else {
+        foreach ($ace in $descriptor.DiscretionaryAcl) {
+            if ($ace -isnot [Security.AccessControl.QualifiedAce] -or $ace.IsCallback) { continue }
+            if (([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+            $sid = $ace.SecurityIdentifier.Value
+            # SERVICE_CHANGE_CONFIG / WRITE_DAC / WRITE_OWNER / GENERIC_WRITE / GENERIC_ALL.
+            if (($ace.AccessMask -band 0x500C0002) -eq 0) { continue }
+            $entry = 'Sid={0} Mask=0x{1:X8} Rights=service-configuration-or-ACL-control' -f $sid, $ace.AccessMask
+            if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and $script:CurrentSidSet.ContainsKey($sid)) { $allow += $entry }
+            if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessDenied -and $script:DenySidSet.ContainsKey($sid)) { $deny += $entry }
+        }
+    }
+    return [pscustomobject]@{ Allow=$allow; Deny=$deny }
+}
+
+function Get-ServiceDaclSignal {
+    param([string]$Name)
+    if (-not (Get-Command sc.exe -ErrorAction SilentlyContinue)) { return $null }
+    return Invoke-Check -Name "Service security descriptor: $Name" -ScriptBlock {
+        $output = @(& sc.exe sdshow $Name 2>$null)
+        if ($LASTEXITCODE -ne 0) { throw 'Service descriptor could not be read.' }
+        $sddl = @($output | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(?:[OGDS]:)' }) -join ''
+        if (-not $sddl) { throw 'No service security descriptor was returned.' }
+        ConvertFrom-ServiceSddl $sddl
+    }
+}
+
+function Add-ArtifactFindings {
+    param([string]$Path, [string]$Category, [string]$Title, [string]$Context,
+          [string[]]$Commands, [string]$GroupKey, [string]$Severity='HIGH')
+    if (-not $Path -or -not (Test-SafeLocalPath $Path)) { return }
+    $exists = Test-Path -LiteralPath $Path -PathType Leaf
+    if ($exists) {
+        $signal = Get-AclSignal -Path $Path
+        Add-AclFinding -Category $Category -Title $Title -Signal $signal -Context $Context `
+            -ContextCommands $Commands -GroupKey $GroupKey -Severity $Severity
+    }
+    $parent = Split-Path -Parent $Path
+    $directParent = $parent
+    while ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        $next = Split-Path -Parent $parent
+        if ($next -eq $parent) { return }
+        $parent = $next
+    }
+    if (-not $parent -or -not (Test-SafeLocalPath $parent)) { return }
+    $parentSignal = Get-AclSignal -Path $parent
+    if (@($parentSignal.Allow).Count -eq 0) { return }
+    $needed = if ($parent -eq $directParent) { 2 } else { 6 }
+    if (($parentSignal.AllowMask -band $needed) -ne $needed -and ($parentSignal.AllowMask -band 0xC0000) -eq 0) { return }
+    Add-AclFinding -Category $Category -Title $Title -Signal $parentSignal -Severity MED `
+        -Context "$Context; Artifact=$Path; Missing=$(-not $exists); Directory control needs replacement or DLL-resolution confirmation" `
+        -ContextCommands $Commands -GroupKey $GroupKey
+}
+
 function Collect-Services {
     $services = Invoke-Check -Name 'Win32_Service' -ScriptBlock {
         Get-CimInstance -ClassName Win32_Service -Property Name, DisplayName, StartName, StartMode, State, PathName
     }
     $lines = New-Object 'System.Collections.Generic.List[string]'
     foreach ($service in @($services | Sort-Object Name)) {
-        if (-not (Test-PrivilegedServiceAccount -Account $service.StartName)) { continue }
-        $serviceCommands = @(Get-ServiceCheckCommands $service.Name)
+        if ($null -eq $service -or -not $service.StartName -or $service.StartName -in $script:IdentityNames) { continue }
+        $severity = if (Test-PrivilegedServiceAccount $service.StartName) { 'HIGH' } else { 'MED' }
+        $commands = @(Get-ServiceCheckCommands $service.Name)
         $groupKey = "service:$($service.Name)"
+        $title = "Service candidate: $($service.Name)"
+        $context = "Account=$($service.StartName); Mode=$($service.StartMode); State=$($service.State)"
         $image = Expand-CommandPath -CommandLine $service.PathName
-        [void]$lines.Add("Service=$($service.Name) Account=$($service.StartName) Mode=$($service.StartMode) State=$($service.State) Image=$image")
-        $inspect = ($Mode -eq 'Full') -or ($service.StartMode -eq 'Auto') -or ($service.State -eq 'Running')
-        if (-not $inspect -or -not $image -or -not (Test-SafeLocalPath -Path $image)) { continue }
-        if (Test-Path -LiteralPath $image -PathType Leaf) {
-            $fileAcl = Get-AclSignal -Path $image
-            Add-AclFinding -Category 'service' -Title "Service candidate: $($service.Name)" `
-                -Signal $fileAcl -Context "Account=$($service.StartName); Mode=$($service.StartMode); State=$($service.State)" `
-                -ContextCommands $serviceCommands -GroupKey $groupKey
+        [void]$lines.Add("Service=$($service.Name) $context Image=$image")
+
+        # Read stopped/manual services too: configuration access does not require a running image.
+        $dacl = Get-ServiceDaclSignal $service.Name
+        if ($null -ne $dacl -and @($dacl.Allow).Count -gt 0) {
+            $daclSeverity = if (@($dacl.Deny).Count -gt 0) { 'MED' } else { $severity }
+            Add-Finding -Severity $daclSeverity -Category service -Title $title -GroupKey $groupKey `
+                -Evidence ("$context`nService object: configuration/ACL control`n" + (@($dacl.Allow) -join "`n") + "`nDeny=" + (@($dacl.Deny) -join '; ')) `
+                -NextCheck 'Confirm CHANGE_CONFIG or ACL-control access, the service account and start/restart conditions.' -Commands $commands
         }
-        $parent = Split-Path -Parent $image
-        if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
-            $parentAcl = Get-AclSignal -Path $parent
-            Add-AclFinding -Category 'service' -Title "Service candidate: $($service.Name)" `
-                -Signal $parentAcl -Context "Image=$image; Account=$($service.StartName)" `
-                -ContextCommands $serviceCommands -GroupKey $groupKey
+
+        $artifacts = @(Get-TaskPaths -Execute $service.PathName -Arguments $service.PathName)
+        $serviceKey = "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$($service.Name)"
+        $dll = Get-RegistryDword -Path "$serviceKey\Parameters" -Name ServiceDll
+        if ($dll -is [string] -and $dll) {
+            $dll = [Environment]::ExpandEnvironmentVariables($dll.Trim().Trim('"'))
+            if ($dll -match '^\\SystemRoot\\') { $dll = $env:SystemRoot + $dll.Substring(11) }
+            $artifacts += $dll
         }
-        $unquoted = @(Get-UnquotedCandidates -RawCommand $service.PathName -ImagePath $image)
-        if ($unquoted.Count -gt 0) {
-            $controlledCandidates = New-Object 'System.Collections.Generic.List[string]'
-            $candidateCommands = @($serviceCommands)
-            foreach ($candidate in $unquoted) {
-                $candidateParent = Split-Path -Parent $candidate
-                if ($candidateParent -and (Test-Path -LiteralPath $candidateParent -PathType Container)) {
-                    $signal = Get-AclSignal -Path $candidateParent
-                    if (@($signal.Allow).Count -gt 0) {
-                        [void]$controlledCandidates.Add("Candidate=$candidate`n$(Format-AclSignal $signal)")
-                        $candidateCommands += "Get-Acl -LiteralPath $(Quote-PowerShellLiteral $candidateParent) | Format-List Owner,AccessToString"
-                    }
-                }
-            }
-            if ($controlledCandidates.Count -gt 0) {
-                Add-Finding -Severity 'HIGH' -Category 'unquoted-service-path' `
-                    -Title "Service candidate: $($service.Name)" `
-                    -Evidence ("RawPath=$(Sanitize-Text $service.PathName)`n" + ($controlledCandidates.ToArray() -join "`n")) `
-                    -NextCheck 'Confirm candidate resolution order, effective create/replace rights, and service trigger rights.' `
-                    -Commands $candidateCommands -GroupKey $groupKey
+        foreach ($artifact in @($artifacts | Select-Object -Unique)) {
+            Add-ArtifactFindings -Path $artifact -Category service -Title $title -Context $context `
+                -Commands $commands -GroupKey $groupKey -Severity $severity
+        }
+
+        if ($image -and (Test-SafeLocalPath $image)) {
+            foreach ($candidate in @(Get-UnquotedCandidates -RawCommand $service.PathName -ImagePath $image)) {
+                # An existing candidate must itself be controllable; directory creation alone is insufficient.
+                $existing = Test-Path -LiteralPath $candidate -PathType Leaf
+                $object = if ($existing) { $candidate } else { Split-Path -Parent $candidate }
+                if (-not $object -or -not (Test-Path -LiteralPath $object)) { continue }
+                $signal = Get-AclSignal -Path $object
+                if (@($signal.Allow).Count -eq 0) { if ($existing) { break }; continue }
+                if (-not $existing -and ($signal.AllowMask -band 0xC0002) -eq 0) { continue }
+                Add-AclFinding -Category service -Title $title -Signal $signal -Severity $severity `
+                    -Context "$context; UnquotedCandidate=$candidate; Existing=$existing" `
+                    -ContextCommands $commands -GroupKey $groupKey
+                # A present executable ends the search sequence even if it is not writable.
+                if ($existing) { break }
             }
         }
-        if ($Mode -eq 'Full' -and $image -notlike "$env:windir\*") {
-            $serviceKey = "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$($service.Name)"
-            if (Test-Path -LiteralPath $serviceKey) {
-                $keyAcl = Get-AclSignal -Path $serviceKey -Kind Registry
-                Add-AclFinding -Category 'service-registry' -Title "Service candidate: $($service.Name)" `
-                    -Signal $keyAcl -Context "Account=$($service.StartName); Image=$image" `
-                    -ContextCommands $serviceCommands -GroupKey $groupKey
-            }
+        if (Test-Path -LiteralPath $serviceKey) {
+            Add-AclFinding -Category service -Title $title -Signal (Get-AclSignal -Path $serviceKey -Kind Registry) `
+                -Context "$context; Service registry configuration" -Severity $severity -ContextCommands $commands -GroupKey $groupKey
         }
     }
-    Add-Section -Title 'Privileged services' -Lines $lines.ToArray()
+    Add-Section -Title 'Service execution paths and security descriptors' -Lines $lines.ToArray()
 }
 
 function Get-TaskPaths {
-    param([string]$Execute, [string]$Arguments)
+    param([string]$Execute, [string]$Arguments, [string]$WorkingDirectory='')
     $paths = New-Object 'System.Collections.Generic.List[string]'
     $image = Expand-CommandPath -CommandLine $Execute
     if ($image) { [void]$paths.Add($image) }
-    if ($Arguments) {
-        foreach ($match in [regex]::Matches($Arguments, '(?i)([A-Za-z]:\\[^"'']+?\.(?:ps1|bat|cmd|vbs|js|exe))')) {
-            [void]$paths.Add($match.Groups[1].Value.Trim())
+    $expanded = [Environment]::ExpandEnvironmentVariables($Arguments)
+    foreach ($match in [regex]::Matches($expanded, '(?i)([A-Za-z]:\\[^"''\r\n]+?\.(?:ps1|bat|cmd|vbs|js|exe|dll|py))(?=["''\s,]|$)')) {
+        [void]$paths.Add($match.Groups[1].Value.Trim())
+    }
+    $work = [Environment]::ExpandEnvironmentVariables($WorkingDirectory.Trim().Trim('"'))
+    if ($work -match '^[A-Za-z]:\\') {
+        $relative = $Execute.Trim().Trim('"')
+        if ($relative -match '^(?:\.\\)?[^:\r\n]+\.(?:exe|com|ps1|bat|cmd|vbs|js)$') {
+            [void]$paths.Add([IO.Path]::GetFullPath((Join-Path $work $relative)))
+        }
+        foreach ($match in [regex]::Matches($expanded, '(?i)(?:^|\s)(?:"(?<path>[^":\r\n]+\.(?:ps1|bat|cmd|vbs|js|py))"|''(?<path>[^'':\r\n]+\.(?:ps1|bat|cmd|vbs|js|py))''|(?<path>[^:"''\s]+\.(?:ps1|bat|cmd|vbs|js|py)))(?=\s|$)')) {
+            [void]$paths.Add([IO.Path]::GetFullPath((Join-Path $work $match.Groups['path'].Value)))
         }
     }
     return @($paths.ToArray() | Select-Object -Unique)
@@ -576,44 +663,24 @@ function Collect-ScheduledTasks {
         if ($null -eq $task) { continue }
         $userId = [string]$task.Principal.UserId
         $runLevel = [string]$task.Principal.RunLevel
-        $privileged = ($userId -match '^(?i)(SYSTEM|S-1-5-18|NT AUTHORITY\\SYSTEM)$') -or ($runLevel -eq 'Highest')
-        if (-not $privileged) { continue }
+        if ($userId -in $script:IdentityNames) { continue }
+        $system = $userId -match '^(?i)(SYSTEM|S-1-5-18|NT AUTHORITY\\SYSTEM)$'
+        if (-not $system -and $runLevel -ne 'Highest' -and -not $userId) { continue }
+        $severity = if ($system -and [string]$task.State -ne 'Disabled') { 'HIGH' } else { 'MED' }
         foreach ($action in @($task.Actions)) {
             if (-not $action.PSObject.Properties['Execute']) { continue }
-            $taskCommands = @(Get-TaskCheckCommands -Name $task.TaskName -Path $task.TaskPath)
+            $commands = @(Get-TaskCheckCommands -Name $task.TaskName -Path $task.TaskPath)
             $groupKey = "task:$($task.TaskPath)$($task.TaskName)"
-            $paths = @(Get-TaskPaths -Execute ([string]$action.Execute) -Arguments ([string]$action.Arguments))
-            if ($Mode -eq 'Quick' -and $task.TaskPath -like '\Microsoft\Windows\*') {
-                $outsideWindows = @($paths | Where-Object { $_ -notlike "$env:windir\*" })
-                if ($outsideWindows.Count -eq 0) { continue }
-            }
-            [void]$lines.Add("Task=$($task.TaskPath)$($task.TaskName) Principal=$userId RunLevel=$runLevel Execute=$($action.Execute)")
-            if ($paths.Count -eq 0 -and $action.Execute -and $task.TaskPath -notlike '\Microsoft\Windows\*') {
-                Add-Finding -Severity 'MED' -Category 'scheduled-task' `
-                    -Title "Privileged task has a relative or unresolved action: $($task.TaskName)" `
-                    -Evidence "Task=$($task.TaskPath)$($task.TaskName); Principal=$userId; Execute=$(Sanitize-Text $action.Execute)" `
-                    -NextCheck 'Inspect WorkingDirectory and the action arguments; confirm a writable search location used by this task.' `
-                    -Commands $taskCommands -GroupKey $groupKey
-            }
+            $working = if ($action.PSObject.Properties['WorkingDirectory']) { [string]$action.WorkingDirectory } else { '' }
+            $paths = @(Get-TaskPaths -Execute ([string]$action.Execute) -Arguments ([string]$action.Arguments) -WorkingDirectory $working)
+            [void]$lines.Add("Task=$($task.TaskPath)$($task.TaskName) Principal=$userId RunLevel=$runLevel Execute=$($action.Execute) WorkingDirectory=$working")
             foreach ($path in $paths) {
-                if (-not (Test-SafeLocalPath -Path $path)) { continue }
-                if (Test-Path -LiteralPath $path -PathType Leaf) {
-                    $fileAcl = Get-AclSignal -Path $path
-                    Add-AclFinding -Category 'scheduled-task' -Title "Scheduled task candidate: $($task.TaskName)" `
-                        -Signal $fileAcl -Context "Principal=$userId; RunLevel=$runLevel; Task=$($task.TaskPath)$($task.TaskName)" `
-                        -ContextCommands $taskCommands -GroupKey $groupKey
-                }
-                $parent = Split-Path -Parent $path
-                if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
-                    $parentAcl = Get-AclSignal -Path $parent
-                    Add-AclFinding -Category 'scheduled-task' -Title "Scheduled task candidate: $($task.TaskName)" `
-                        -Signal $parentAcl -Context "Artifact=$path; Principal=$userId" `
-                        -ContextCommands $taskCommands -GroupKey $groupKey
-                }
+                Add-ArtifactFindings -Path $path -Category scheduled-task -Title "Scheduled task candidate: $($task.TaskName)" `
+                    -Context "Principal=$userId; RunLevel=$runLevel; State=$($task.State)" -Commands $commands -GroupKey $groupKey -Severity $severity
             }
         }
     }
-    Add-Section -Title 'Privileged scheduled tasks' -Lines $lines.ToArray()
+    Add-Section -Title 'Scheduled task consumers and working directories' -Lines $lines.ToArray()
 }
 
 function Get-RegistryDword {
@@ -671,23 +738,33 @@ function Collect-CredentialClues {
         "$env:windir\Panther\Unattend.xml",
         "$env:windir\Panther\Unattend\Unattend.xml",
         "$env:windir\System32\Sysprep\unattend.xml",
+        "$env:windir\System32\Sysprep\sysprep.inf",
+        "$env:SystemDrive\sysprep.inf",
+        "$env:SystemDrive\inetpub\wwwroot\web.config",
         "$env:SystemDrive\unattend.xml",
         "$env:SystemDrive\Windows.old\Windows\Panther\Unattend.xml"
     )
     foreach ($path in $candidateFiles) {
+        if (-not (Test-SafeLocalPath $path)) { continue }
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $item = Invoke-Check -Name "Credential clue metadata: $path" -ScriptBlock { Get-Item -LiteralPath $path -Force }
         $signal = Get-AclSignal -Path $path
         [void]$lines.Add("CandidateFile=$path Size=$($item.Length) Owner=$($signal.Owner) ContentRead=false")
         Add-Finding -Severity 'MED' -Category 'credential-clue' `
-            -Title "Unattended-installation file exists: $path" `
+            -Title "Setup or application configuration exists: $path" `
             -Evidence "Path=$path; Size=$($item.Length); Content was not read." `
             -NextCheck 'Review the referenced setup file for an account that could have higher privileges.' `
             -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $path) -TotalCount 120")
     }
 
-    try {
-        $historyPath = (Get-PSReadLineOption -ErrorAction Stop).HistorySavePath
+    $historyPaths = @()
+    try { $historyPaths += (Get-PSReadLineOption -ErrorAction Stop).HistorySavePath } catch { }
+    if ($env:APPDATA) {
+        $historyPaths += @("$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt", "$env:APPDATA\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt")
+    }
+    foreach ($historyPath in @($historyPaths | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Test-SafeLocalPath $historyPath)) { continue }
+        try {
         if ($historyPath -and (Test-Path -LiteralPath $historyPath -PathType Leaf)) {
             $historyItem = Get-Item -LiteralPath $historyPath -Force
             [void]$lines.Add("PowerShellHistory=$historyPath Size=$($historyItem.Length) ContentRead=false")
@@ -695,15 +772,21 @@ function Collect-CredentialClues {
                 -Title 'PowerShell history file exists' `
                 -Evidence "Path=$historyPath; Size=$($historyItem.Length); Content was not read." `
                 -NextCheck 'Check for runas, remote sessions, backup scripts, and credentials associated with another account.' `
-                -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $historyPath) -Tail 80") }
+                -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $historyPath) -Tail 80") -GroupKey credential:history }
         }
+        } catch { }
     }
-    catch { }
 
     if (Get-Command cmdkey.exe -ErrorAction SilentlyContinue) {
         $cmdkey = Invoke-Check -Name 'Credential Manager references' -ScriptBlock { & cmdkey.exe /list 2>$null }
-        $safeLines = @($cmdkey | Where-Object { $_ -match '(?i)Target:|Type:|User:' })
+        $safeLines = @($cmdkey | Where-Object { $_ -match '(?i)Target:|Type:|User:|\u30bf\u30fc\u30b2\u30c3\u30c8:|\u7a2e\u985e:|\u30e6\u30fc\u30b6\u30fc:' })
         foreach ($line in $safeLines) { [void]$lines.Add("CredentialReference=$(Sanitize-Text $line)") }
+        $domainTargets = @($safeLines | Where-Object { $_ -match '(?i)Domain:(interactive|target)=' })
+        if ($domainTargets.Count -gt 0) {
+            Add-Finding -Severity MED -Category credential-clue -Title 'Stored Windows logon credential references' `
+                -Evidence ($domainTargets -join "`n") -NextCheck 'Check the saved target/account and whether it grants a different lab identity.' `
+                -Commands @('cmdkey.exe /list', 'whoami') -GroupKey credential:saved-logon
+        }
     }
 
     $secretNames = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '(?i)pass(word)?|passwd|secret|token|api[_-]?key|credential' } | Sort-Object)
@@ -751,14 +834,14 @@ function Invoke-DemoData {
         'ACL signal only; effective access intentionally remains unproven.'
     )
     Add-Finding -Severity 'HIGH' -Category 'service' `
-        -Title 'Synthetic privileged service directory ACL signal' `
-        -Evidence "Object=C:\Program Files\Demo App`nAllow=BUILTIN\Users Modify`nConsumer=LocalSystem" `
+        -Title 'Synthetic privileged service binary ACL signal' `
+        -Evidence "Object=C:\Program Files\Demo App\updater.exe`nAllow=BUILTIN\Users Modify`nConsumer=LocalSystem" `
         -NextCheck 'Confirm effective rights, service account, image path, and restart permissions.' `
-        -Commands @("sc.exe qc 'DemoUpdater'", "sc.exe sdshow 'DemoUpdater'", "Get-Acl -LiteralPath 'C:\Program Files\Demo App' | Format-List Owner,AccessToString")
+        -Commands @("sc.exe qc 'DemoUpdater'", "sc.exe sdshow 'DemoUpdater'", "Get-Acl -LiteralPath 'C:\Program Files\Demo App\updater.exe' | Format-List Owner,AccessToString")
     Add-Finding -Severity 'MED' -Category 'scheduled-task' `
-        -Title 'Synthetic relative SYSTEM task action' `
-        -Evidence 'Task=\Demo\Maintenance; Execute=helper.exe; Principal=SYSTEM' `
-        -NextCheck 'Resolve the task working directory and PATH, then verify control of the exact resolved helper.' `
+        -Title 'Synthetic SYSTEM task parent directory ACL signal' `
+        -Evidence 'Task=\Demo\Maintenance; Execute=helper.exe; WorkingDirectory=C:\Demo; ParentCreateFiles=true; Principal=SYSTEM' `
+        -NextCheck 'Confirm the task working directory, resolved helper, directory rights and replacement conditions.' `
         -Commands (Get-TaskCheckCommands -Name 'Maintenance' -Path '\Demo\')
     Add-Finding -Severity LOW -Category context -Title 'Ordinary inventory noise' -Evidence 'Normal system inventory' -NextCheck 'Not an action candidate.'
     return [pscustomobject][ordered]@{

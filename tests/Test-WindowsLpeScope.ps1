@@ -24,13 +24,15 @@ if ($parseErrors.Count -gt 0) {
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("lpe-scope-test-{0}" -f [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $testRoot)
 
+$previousNoColor = $env:NO_COLOR
 try {
+    $env:NO_COLOR = $null
     $textPath = Join-Path $testRoot 'report.txt'
     $htmlPath = Join-Path $testRoot 'report.html'
     $jsonPath = Join-Path $testRoot 'report.json'
 
     $console = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
-        -Demo -Top 1 -Color Always `
+        -Demo -Top 1 `
         -TextReport $textPath -HtmlReport $htmlPath -JsonReport $jsonPath) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "Demo process exited with code $LASTEXITCODE"
@@ -65,7 +67,11 @@ try {
         throw 'Demo report contains no prioritized findings.'
     }
     if ($console -notmatch 'Showing 1/2' -or $console -match '\[2\]\[MED\]') { throw 'Top limit did not produce a compact console.' }
-    if (-not $console.Contains([string][char]27)) { throw 'Forced ANSI color was not emitted.' }
+    if (-not $console.Contains([string][char]27)) { throw 'Default ANSI color was not emitted.' }
+    $env:NO_COLOR = '1'
+    $plain = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Demo) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $plain.Contains([string][char]27)) { throw 'NO_COLOR was not respected.' }
+    $env:NO_COLOR = $null
     if ($console -match '\[01\]' -or $allOutput -match 'Ordinary inventory noise') { throw 'Informational noise leaked into candidates.' }
     if (@($report.Findings).Count -ne 2) { throw 'Top limit incorrectly truncated the complete report.' }
     foreach ($finding in $report.Findings) {
@@ -87,9 +93,11 @@ try {
     }
 
     & (Join-Path $PSScriptRoot 'Test-WindowsCandidates.ps1')
+    & (Join-Path $PSScriptRoot 'Test-WindowsCoverage.ps1')
     Write-Host 'Windows report, compact view, ANSI, commands, filtering and redaction tests: PASS' -ForegroundColor Green
 }
 finally {
+    $env:NO_COLOR = $previousNoColor
     if (Test-Path -LiteralPath $testRoot) {
         $resolvedTestRoot = (Resolve-Path -LiteralPath $testRoot).Path
         $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'

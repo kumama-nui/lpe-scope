@@ -2,12 +2,15 @@
 
 A compact Linux and Windows LPE reconnaissance helper for OSCP-style labs. Each candidate comes with **priority, evidence, and ready-to-copy next commands**.
 
-## v1.1: fewer distractions, useful next steps
+## v1.2: broader pattern coverage, compact defaults
 
+- **No display arguments needed:** ANSI colors, top 10 candidates and next commands are enabled by default, including remote shells.
+- Linux follows root cron/run-parts, interpreter scripts, literal working directories, job-specific PATH and writable replacement parents. SUID/capability scans also cover eligible local mounts.
+- Windows checks service-object configuration rights, stopped/manual services, registered ServiceDll paths and wrapper scripts. Task scripts use an explicit working directory when available.
 - The terminal shows the **top 10 candidates** by default. Raw inventories stay in supporting evidence.
 - **Red / orange:** check first. **Yellow:** a condition still needs checking. **Green:** next commands.
-- Findings for the same Windows service or scheduled task are merged.
-- Normal administrator ACLs, inherit-only ACEs, ordinary PATH entries, standard SUID binaries, and basic inventories do not become action candidates.
+- Findings for the same Windows service/task or Linux job artifact are merged.
+- Attribute-only ACLs, unresolved task paths, unrelated user cron/PATH entries, standard SUID binaries and inactive privilege bits do not become action candidates.
 - HTML includes severity filters, copy buttons, and collapsed evidence.
 - All candidates remain available in reports and with `--all-findings` / `-AllFindings`.
 - Suggestions are displayed, never executed automatically.
@@ -17,19 +20,19 @@ A compact Linux and Windows LPE reconnaissance helper for OSCP-style labs. Each 
 Linux (Bash 4+):
 
 ```bash
-bash linux/lpe-scope.sh --color always
+bash linux/lpe-scope.sh
 bash linux/lpe-scope.sh --full --html /tmp/lpe.html --report /tmp/lpe.txt
 ```
 
 Windows (Windows PowerShell 5.1+):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\lpe-scope.ps1 -Color Always
+.\windows\lpe-scope.ps1
 
 .\windows\lpe-scope.ps1 -Mode Full -HtmlReport .\lpe.html -JsonReport .\lpe.json
 ```
 
-Force color in a remote shell with `--color always` / `-Color Always`. Use `--no-color` / `-NoColor` for plain output.
+Color is on by default. `NO_COLOR=1`, `--no-color` or `-NoColor` can disable it. Reports are saved only when requested; text/JSON reports contain no ANSI sequences.
 
 | Display | Linux | Windows |
 |---|---|---|
@@ -46,13 +49,13 @@ Force color in a remote shell with `--color always` / `-Color Always`. Use `--no
 ```text
 [1][HIGH] Service candidate: DemoUpdater
   | Context=Account=LocalSystem
-  | Object=C:\Program Files\Demo App
+  | Object=C:\Program Files\Demo App\updater.exe
   | Allow=Sid=S-1-5-32-545 Type=Allow Rights=Modify
   Confirm: Check the account, consumed path, permissions and trigger.
   Next commands (PowerShell):
     sc.exe qc 'DemoUpdater'
     sc.exe sdshow 'DemoUpdater'
-    Get-Acl -LiteralPath 'C:\Program Files\Demo App' | Format-List Owner,AccessToString
+    Get-Acl -LiteralPath 'C:\Program Files\Demo App\updater.exe' | Format-List Owner,AccessToString
 ```
 
 ## Focus
@@ -62,6 +65,8 @@ The selection follows the Linux and Windows privilege-escalation topics in OffSe
 **Linux:** sudo rules, critical file permissions, cron/systemd consumers, unusual or useful SUID binaries, capabilities, readable application configs and user trails, writable root-process executables. OS/kernel/build and local listeners remain supporting context.
 
 **Windows:** current token privileges, services and referenced files/directories, unquoted service paths with a relevant ACL signal, scheduled tasks, installer policy, Winlogon and unattended-file clues, PowerShell history. OS/build and local listeners remain supporting context.
+
+See the [coverage and limitations matrix / 日本語](docs/coverage-ja.md). Static evidence does not resolve arbitrary DLL loads, script imports, effective systemd drop-ins or exact kernel exploit applicability.
 
 Removed from collection: broad driver/signature inventories, installed-software inventories, generic autorun/PATH ACL sweeps, storage/mount inventories, container/socket surveys, network routes/firewall inventories, and kernel-module/hardening dumps. These subjects are not declared universally irrelevant; they are outside this tool's focused scan.
 
@@ -85,12 +90,13 @@ bash tests/test-linux.sh
 .\tests\Test-WindowsLpeScope.ps1
 ```
 
-Tests use synthetic data: no live target scans. They cover compact output, colors, complete reports, commands, grouping, ACL filtering, quoting, HTML escaping and redaction.
+Tests use synthetic data: no live target scans. They cover positive and negative cron/PATH/wildcard cases, mount exclusions, service DACLs, exact data rights, task working directories, grouping, default colors, commands, complete reports, escaping and redaction. Windows tests include Windows PowerShell 5.1.
 
 ## Guides and references
 
 - [Linux guide / 日本語](docs/linux-ja.md)
 - [Windows guide / 日本語](docs/windows-ja.md)
+- [Pattern coverage and manual checks / 日本語](docs/coverage-ja.md)
 - [Changes](CHANGELOG.md)
 - Microsoft: [Win32_Service](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-service), [Get-ScheduledTask](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/get-scheduledtask), [AlwaysInstallElevated](https://learn.microsoft.com/en-us/windows/win32/msi/alwaysinstallelevated)
 

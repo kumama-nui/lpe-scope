@@ -6,7 +6,7 @@ test_dir=$(mktemp -d -t lpe-scope-test.XXXXXXXX)
 trap 'rm -rf -- "$test_dir"' EXIT
 export TMPDIR="$test_dir"
 bash -n "$script"
-bash "$script" --demo --top 1 --color always --report "$test_dir/report.txt" --html "$test_dir/report.html" >"$test_dir/console"
+env -u NO_COLOR bash "$script" --demo --top 1 --report "$test_dir/report.txt" --html "$test_dir/report.html" >"$test_dir/console"
 grep -q 'Showing 1/3' "$test_dir/console"
 grep -q $'\033\[' "$test_dir/console"
 ! grep -q '\[2\]\[HIGH\]' "$test_dir/console"
@@ -20,6 +20,8 @@ grep -q 'NEXT COMMANDS / Bash' "$test_dir/report.html"
 bash "$script" --demo --no-color --all-findings >"$test_dir/plain"
 ! grep -q $'\033' "$test_dir/plain"
 grep -q '\[3\]\[MED\]' "$test_dir/plain"
+NO_COLOR=1 bash "$script" --demo >"$test_dir/no-color-env"
+! grep -q $'\033' "$test_dir/no-color-env"
 
 # Load definitions without evaluating the live entry point.
 source <(sed '/^banner$/,$d' "$script")
@@ -32,16 +34,18 @@ roundtrip=$(bash -c "printf '%s' $quoted")
 # Fake collection results; no target filesystem or host enumeration is used.
 have() { [[ $1 == getcap ]]; }
 run_limited_quiet() {
-  if [[ $1 == find ]]; then
+  if [[ $* != *'-exec getcap'* ]]; then
     printf '%s\n' $'-rwsr-xr-x\troot:root\t/usr/bin/passwd' $'-rwsr-xr-x\troot:root\t/opt/python3.11'
   else
-    printf '%s\n' '/usr/bin/ping cap_net_raw=ep' '/opt/Lab Python/python3.11 cap_setuid=ep'
+    printf '%s\n' '/usr/bin/ping cap_net_raw=ep' '/opt/Lab Python/python3.11 cap_setuid=ep' '/opt/inheritable cap_setuid=i cap_net_raw+ep'
   fi
 }
 file_meta() { printf 'root:root %s\n' "$1"; }
+path_is_executable() { return 0; }
 collect_suid_and_capabilities
 [[ ${#FIND_SEV[@]} -eq 2 ]]
 [[ ${FIND_TITLE[0]} == 'High-leverage SUID binary: python3.11' ]]
 [[ ${FIND_COMMANDS[1]} == *'getcap -v /opt/Lab\ Python/python3.11'* ]]
 [[ ${FIND_TITLE[*]} != *passwd* && ${FIND_TITLE[*]} != *ping* ]]
 printf 'Linux compact view, reports, color, quoting, redaction and candidate tests: PASS\n'
+bash "$root/tests/test-linux-coverage.sh"
