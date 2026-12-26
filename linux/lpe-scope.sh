@@ -6,13 +6,18 @@ set -uo pipefail
 umask 077
 export LC_ALL=C
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 MODE="quick"
 MAX_ITEMS=80
 COMMAND_TIMEOUT=6
 TIMEOUT_EXPLICIT=0
 USE_COLOR=1
-QUIET=0
+QUIET=1
+DETAILS=0
+TOP=10
+ALL_FINDINGS=0
+COLOR_MODE=auto
+DEMO=0
 REVEAL_SECRETS=0
 TEXT_REPORT=""
 HTML_REPORT=""
@@ -28,6 +33,7 @@ declare -a FIND_CAT=()
 declare -a FIND_TITLE=()
 declare -a FIND_EVIDENCE=()
 declare -a FIND_NEXT=()
+declare -a FIND_COMMANDS=()
 declare -a PHASE_TIMINGS=()
 declare -A FINDING_KEYS=()
 
@@ -48,6 +54,11 @@ Options:
   --reveal-secrets      Include matched secret values; default shows names/paths only
   --no-color            Disable ANSI colors
   --quiet               Show findings only; reports still contain evidence
+  --details             Print supporting evidence (default: compact candidates)
+  --top N               Show the first N candidates (default: 10)
+  --all-findings         Show every candidate in the terminal
+  --color auto|always|never  Force ANSI color for remote/non-TTY shells
+  --demo                Synthetic output only; no host enumeration
   -h, --help            Show help
   -V, --version         Show version
 
@@ -101,8 +112,21 @@ while (($#)); do
       TIMEOUT_EXPLICIT=1
       ;;
     --reveal-secrets) REVEAL_SECRETS=1 ;;
-    --no-color) USE_COLOR=0 ;;
+    --color)
+      shift
+      case "${1:-}" in auto|always|never) COLOR_MODE=$1 ;; *) die '--color requires auto, always, or never' ;; esac
+      ;;
+    --top)
+      shift
+      is_uint "${1:-}" || die '--top requires a positive integer'
+      ((10#$1 > 0)) || die '--top must be greater than zero'
+      TOP=$((10#$1))
+      ;;
+    --no-color) COLOR_MODE=never ;;
     --quiet) QUIET=1 ;;
+    --details) DETAILS=1; QUIET=0 ;;
+    --all-findings) ALL_FINDINGS=1 ;;
+    --demo) DEMO=1 ;;
     -h|--help) usage; exit 0 ;;
     -V|--version) printf 'LPE-Scope %s\n' "$VERSION"; exit 0 ;;
     --) shift; break ;;
@@ -115,7 +139,7 @@ if [[ $MODE == full && $TIMEOUT_EXPLICIT == 0 ]]; then
   COMMAND_TIMEOUT=20
 fi
 
-if [[ ! -t 1 || -n ${NO_COLOR:-} || ${TERM:-dumb} == "dumb" ]]; then
+if [[ $COLOR_MODE == never ]] || { [[ $COLOR_MODE == auto ]] && [[ ! -t 1 || -n ${NO_COLOR:-} || ${TERM:-dumb} == "dumb" ]]; }; then
   USE_COLOR=0
 fi
 
@@ -184,8 +208,8 @@ redact_text() {
     printf '%s' "$text"
     return
   fi
-  printf '%s' "$text" | sed -E \
-    -e 's/(([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd])?|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn])[[:space:]]*[:=][[:space:]]*)[^ ,;]+/\1<redacted>/g' \
+  printf '%s' "$text" | tr -d '\000-\010\013\014\016-\037\177' | sed -E \
+    -e 's/((^|[^[:alnum:]_])([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd])?|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn])[[:space:]]*[:=][[:space:]]*)[^ ,;]+/\1<redacted>/g' \
     -e 's/((--?)([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd])?|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[[:space:]]+)[^ ,;]+/\1<redacted>/g' \
     -e 's#(://[^:/[:space:]]+:)[^@/[:space:]]+@#\1<redacted>@#g'
 }
@@ -196,9 +220,13 @@ plain_emit() {
 
 banner() {
   local user host uid
-  user=$(id -un 2>/dev/null || printf 'unknown')
-  uid=$(id -u 2>/dev/null || printf '?')
-  host=$(hostname 2>/dev/null || printf 'unknown')
+  if ((DEMO)); then
+    user=student; uid=1000; host=demo-linux
+  else
+    user=$(id -un 2>/dev/null || printf 'unknown')
+    uid=$(id -u 2>/dev/null || printf '?')
+    host=$(hostname 2>/dev/null || printf 'unknown')
+  fi
   printf '%s\n' "${C_BLUE}+------------------------------------------------------------------+${C_RESET}"
   printf '%s\n' "${C_BLUE}|${C_RESET} ${C_BOLD}LPE-SCOPE ${VERSION}${C_RESET}  Linux Privilege Escalation Recon              ${C_BLUE}|${C_RESET}"
   printf '%s\n' "${C_BLUE}+------------------------------------------------------------------+${C_RESET}"
@@ -216,7 +244,7 @@ banner() {
 
 add_section() {
   local title=$1 body=${2:-}
-  body=$(limit_text "$body")
+  body=$(limit_text "$(redact_text "$body")")
   SECTION_TITLES+=("$title")
   SECTION_BODIES+=("$body")
   plain_emit ""
@@ -249,8 +277,21 @@ severity_color() {
   esac
 }
 
+shell_quote() { printf '%q' "$1"; }
+
+path_check_commands() {
+  local path=$1 quoted
+  quoted=$(shell_quote "$path")
+  printf 'ls -ld -- %s\nnamei -l -- %s' "$quoted" "$quoted"
+}
+
 add_finding() {
-  local sev=$1 cat=$2 title=$3 evidence=$4 next=$5 key
+  local sev=$1 cat=$2 title=$3 evidence=$4 next=$5 commands=${6:-} key
+  # Informational inventories never enter the action queue.
+  [[ $sev == LOW || -z $commands ]] && return 0
+  evidence=$(redact_text "$evidence")
+  title=$(redact_text "$title")
+  next=$(redact_text "$next")
   key="$sev|$cat|$title|$evidence"
   [[ -n ${FINDING_KEYS[$key]+x} ]] && return
   FINDING_KEYS[$key]=1
@@ -259,6 +300,7 @@ add_finding() {
   FIND_TITLE+=("$title")
   FIND_EVIDENCE+=("$evidence")
   FIND_NEXT+=("$next")
+  FIND_COMMANDS+=("$commands")
 }
 
 in_word_list() {
@@ -311,44 +353,20 @@ $os"
       "Re-run from the intended low-privilege shell for meaningful LPE results."
   fi
 
-  for group in $groups; do
-    case "$group" in
-      docker|lxd|lxc|disk)
-        add_finding HIGH groups "Privileged group membership: $group" \
-          "Current groups: $groups" \
-          "Confirm access to the associated socket/device and document the exact privilege boundary."
-        ;;
-      shadow)
-        add_finding HIGH groups "Sensitive group membership: shadow" \
-          "Current groups: $groups" \
-          "Check whether /etc/shadow or equivalent credential stores are readable."
-        ;;
-      sudo|wheel|admin)
-        add_finding MED groups "Administrative group membership: $group" \
-          "Current groups: $groups" \
-          "Run sudo -l with an authorized credential and review allowed commands and SETENV rules."
-        ;;
-      adm|systemd-journal)
-        add_finding LOW groups "Log-reading group membership: $group" \
-          "Current groups: $groups" \
-          "Review service, cron, and authentication logs for paths, arguments, and credential exposure."
-        ;;
-    esac
-  done
-
   if have sudo; then
     sudo_out=$(run_limited sudo -n -l || true)
     [[ -n $sudo_out ]] || sudo_out="sudo -n -l returned no policy output (password may be required)."
     add_section "Non-interactive sudo policy" "$(redact_text "$sudo_out")"
-    if grep -qi 'NOPASSWD' <<<"$sudo_out"; then
-      add_finding HIGH sudo "NOPASSWD sudo rule is visible" \
-        "$(limit_text "$(grep -i 'NOPASSWD' <<<"$sudo_out")")" \
-        "Map each permitted binary and argument restriction to its documented behavior; check GTFOBins manually."
-    fi
-    if grep -Eqi '(^|[/[:space:]])(apt|apt-get|awk|bash|busybox|cp|docker|env|find|less|man|more|mount|nmap|perl|python3?|ruby|rsync|tar|tee|vi|vim|wget)([[:space:],:*]|$)' <<<"$sudo_out"; then
-      add_finding HIGH sudo "Sudo policy contains a commonly abusable utility" \
-        "$(limit_text "$(grep -Ei '(apt|apt-get|awk|bash|busybox|cp|docker|env|find|less|man|more|mount|nmap|perl|python3?|ruby|rsync|tar|tee|vi|vim|wget)' <<<"$sudo_out")")" \
-        "Verify the exact command, wildcard, environment, and argument constraints against GTFOBins."
+    if grep -qi 'NOPASSWD' <<<"$sudo_out" || grep -Eq '^[[:space:]]*\([^)]*\).*(ALL|/)' <<<"$sudo_out"; then
+      add_finding HIGH sudo "Sudo rules worth checking" \
+        "$(limit_text "$(grep -E '^[[:space:]]*\(|NOPASSWD|SETENV' <<<"$sudo_out")")" \
+        "Check RunAs, exact arguments, SETENV and the allowed binary's GTFOBins behavior." \
+        $'sudo -n -ll\nid'
+    elif grep -qi 'password.*required' <<<"$sudo_out"; then
+      add_finding MED sudo "Sudo policy requires authentication" \
+        'The non-interactive policy query could not determine allowed commands.' \
+        'If you have the current user password, list the policy interactively.' \
+        'sudo -l'
     fi
   else
     add_section "Non-interactive sudo policy" "sudo is not installed or not present in PATH."
@@ -362,17 +380,6 @@ $os"
     [[ -n $entry ]] || entry="."
     mode=$(file_meta "$entry" 2>/dev/null || printf 'missing')
     path_body+=$'\n'"[$idx] $mode"
-    if [[ $entry == "." ]]; then
-      add_finding HIGH path "Current directory is present in PATH" \
-        "PATH=${PATH:-<unset>}" \
-        "Identify privileged scripts or sudo rules that resolve commands without absolute paths."
-    elif [[ -d $entry && -w $entry ]]; then
-      risk=MED
-      is_world_writable "$entry" && risk=HIGH
-      add_finding "$risk" path "Writable PATH directory: $entry" \
-        "$(file_meta "$entry")" \
-        "Check whether a privileged process inherits this PATH and invokes a command by basename."
-    fi
   done
   add_section "PATH trust chain" "$path_body"
 }
@@ -383,18 +390,7 @@ collect_kernel() {
 kernel release: $(uname -r 2>/dev/null || true)
 architecture: $(uname -m 2>/dev/null || true)
 compiler architecture: $(getconf LONG_BIT 2>/dev/null || true) bit"
-  for name in \
-    kernel.unprivileged_userns_clone \
-    kernel.unprivileged_bpf_disabled \
-    kernel.yama.ptrace_scope \
-    kernel.dmesg_restrict \
-    kernel.kptr_restrict \
-    fs.protected_hardlinks \
-    fs.protected_symlinks; do
-    value=$(sysctl -n "$name" 2>/dev/null || true)
-    [[ -n $value ]] && body+=$'\n'"$name=$value"
-  done
-  add_section "Kernel and hardening context" "$body"
+  add_section "Kernel/build context for manual matching" "$body"
 
   for name in gcc cc clang make python python3 perl ruby go; do
     if have "$name"; then
@@ -405,17 +401,13 @@ compiler architecture: $(getconf LONG_BIT 2>/dev/null || true) bit"
   [[ -n $tools ]] || tools="No common compiler/interpreter found in PATH."
   add_section "Available build and scripting tools" "$tools"
 
-  if have lsmod; then
-    modules=$(run_limited lsmod || true)
-    add_section "Loaded kernel modules" "$modules"
-  fi
 }
 
 collect_critical_permissions() {
-  local paths path body="" meta writable_roots="" depth root world_dirs=""
+  local paths path body="" meta writable_roots="" depth root world_dirs="" commands="" perms owner shown=0
   local writable_tmp="${RUN_LOG}.writable" world_tmp="${RUN_LOG}.world" writable_pid world_pid
   local -a scan_roots=() world_roots=()
-  paths="/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/crontab /etc/ld.so.preload /etc/exports"
+  paths="/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/crontab /etc/ld.so.preload"
   for path in $paths; do
     [[ -e $path ]] || continue
     meta=$(file_meta "$path")
@@ -423,13 +415,15 @@ collect_critical_permissions() {
     if [[ -w $path && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
       add_finding CRIT permissions "Critical system file is writable: $path" \
         "$meta" \
-        "Confirm why the current user can write it; preserve evidence before any authorized validation."
+        "Confirm file and ancestor permissions, ownership, and the privileged consumer." \
+        "$(path_check_commands "$path")"
     fi
   done
   if [[ -r /etc/shadow && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
     add_finding HIGH permissions "/etc/shadow is readable" \
       "$(file_meta /etc/shadow)" \
-      "Assess password-hash exposure and credential reuse without modifying the file."
+      "Check which group or ACL grants read access to this protected file." \
+      $'ls -l -- /etc/shadow\nid\ngetfacl -p -- /etc/shadow'
   fi
   add_section "Critical file permissions" "${body:-No listed critical files were accessible.}"
 
@@ -462,32 +456,28 @@ collect_critical_permissions() {
   writable_roots=$(printf '%s\n' "$writable_roots" | sed '/^[[:space:]]*$/d' | sort -u)
   add_section "Root-owned objects writable by current user" "${writable_roots:-None found in focused paths.}"
   if [[ -n $writable_roots && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-    add_finding HIGH permissions "Root-owned files or directories are user-writable" \
+    while read -r perms owner path; do
+      [[ -n $path ]] || continue
+      commands+="${commands:+$'\n'}$(path_check_commands "$path")"
+      shown=$((shown + 1)); ((shown >= 3)) && break
+    done <<<"$writable_roots"
+    add_finding MED permissions "Root-owned writable objects; privileged consumer unconfirmed" \
       "$(limit_text "$writable_roots")" \
-      "Prioritize objects referenced by root services, cron jobs, PATH entries, imports, or backup scripts."
+      "Correlate these paths with cron or a root service. Commands below cover the first three objects." \
+      "$commands"
   fi
 
   world_dirs=$(printf '%s\n' "$world_dirs" | sed '/^[[:space:]]*$/d' | sort -u)
   add_section "World-writable directories without sticky bit" "${world_dirs:-None found in focused paths.}"
-  if [[ -n $world_dirs ]]; then
-    add_finding MED permissions "Non-sticky world-writable directories found" \
-      "$(limit_text "$world_dirs")" \
-      "Check whether a privileged job consumes predictable files, follows links, or executes content there."
-  fi
 
-  if [[ $MODE == full ]]; then
-    local full_writable
-    full_writable=$(run_shell_limited "find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /run \\) -prune -o -writable \\( -type f -o -type d \\) -printf '%M %u:%g %p\\n' 2>/dev/null" || true)
-    add_section "Full root-filesystem writable inventory" "${full_writable:-No results, or the scan timed out.}"
-  fi
 }
 
 collect_scheduled_tasks() {
   local cron_body="" cron_files="" file path cron_writable="" referenced="" timers="" units="" unit_exec="" unit_line=""
-  local canonical
+  local canonical cron_commands="" ref_commands="" unit_commands=""
   local -a systemd_roots=()
   declare -A seen_systemd_roots=()
-  for file in /etc/crontab /etc/anacrontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
+  for file in /etc/crontab /etc/anacrontab /etc/cron.d/* /var/spool/cron/crontabs/root /var/spool/cron/root; do
     [[ -f $file ]] || continue
     cron_files+="${cron_files:+$'\n'}$file"
     if [[ -r $file ]]; then
@@ -496,13 +486,15 @@ collect_scheduled_tasks() {
     fi
     if [[ -w $file && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
       cron_writable+="${cron_writable:+$'\n'}$(file_meta "$file")"
+      cron_commands+="${cron_commands:+$'\n'}$(path_check_commands "$file")"$'\n'"sed -n '1,100p' -- $(shell_quote "$file")"
     fi
   done
   add_section "Cron jobs" "${cron_body:-No readable system cron entries found.}"
   if [[ -n $cron_writable ]]; then
     add_finding CRIT cron "System cron definition is writable" \
       "$cron_writable" \
-      "Confirm execution user and schedule; preserve the original content before authorized validation."
+      "Check the execution user and schedule in this exact cron definition." \
+      "$cron_commands"
   fi
 
   if [[ -n $cron_files ]]; then
@@ -511,13 +503,15 @@ collect_scheduled_tasks() {
       [[ -e $path ]] || continue
       if [[ -w $path && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
         referenced+="${referenced:+$'\n'}$(file_meta "$path")"
+        ref_commands+="${ref_commands:+$'\n'}$(path_check_commands "$path")"
       fi
-    done < <(grep -hEo '/[^[:space:]|&]+' $cron_files 2>/dev/null | sort -u)
+    done < <(while IFS= read -r file; do grep -hEo '/[^[:space:]|&]+' -- "$file" 2>/dev/null; done <<<"$cron_files" | sort -u)
   fi
   if [[ -n $referenced ]]; then
-    add_finding CRIT cron "Cron-referenced path is writable" \
+    add_finding HIGH cron "Cron-referenced path is writable" \
       "$(limit_text "$referenced")" \
-      "Confirm the entry runs as root and whether the writable object is the executed program or sourced data."
+      "Confirm the entry runs as root and whether this path is executed or sourced." \
+      "$ref_commands"$'\n'"grep -R -n -v -E '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d 2>/dev/null"
   fi
 
   if have systemctl; then
@@ -545,18 +539,24 @@ collect_scheduled_tasks() {
       unit_exec=${unit_exec%%[[:space:]]*}
       [[ $unit_exec == /* && -e $unit_exec ]] || continue
       if [[ -w $unit_exec && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-        add_finding CRIT systemd "Systemd Exec path is writable: $unit_exec" \
+        add_finding HIGH systemd "Systemd Exec path is writable: $unit_exec" \
           "unit: $file"$'\n'"$(file_meta "$unit_exec")" \
-          "Confirm the unit's user, activation path, and whether this executable is actually reached."
+          "Confirm User, ExecStart, activation conditions, and the exact executable." \
+          "systemctl show -p User -p ExecStart -p ActiveState -p TriggeredBy -- $(shell_quote "${file##*/}")"$'\n'"$(path_check_commands "$unit_exec")"
       fi
     done < <(run_limited_quiet grep -RHE --include='*.service' --include='*.timer' '^Exec(Start|StartPre|StartPost)=' "${systemd_roots[@]}" || true)
   fi
   units=$(printf '%s\n' "$units" | sed '/^[[:space:]]*$/d' | sort -u)
   add_section "Writable systemd unit files" "${units:-None found.}"
   if [[ -n $units && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
+    while read -r _ _ path; do
+      [[ -n $path ]] || continue
+      unit_commands+="${unit_commands:+$'\n'}systemctl cat -- $(shell_quote "${path##*/}")"
+    done <<<"$units"
     add_finding HIGH systemd "System unit file is writable" \
       "$(limit_text "$units")" \
-      "Determine whether the unit can be started or will run at boot/timer activation under a privileged user."
+      "Check the unit's User and execution path, plus boot/timer activation." \
+      "$unit_commands"
   fi
 
   local cron_log=""
@@ -569,7 +569,7 @@ collect_scheduled_tasks() {
 }
 
 collect_suid_and_capabilities() {
-  local suid_data path base odd="" high_bins="" cap_data="" cap_line="" perms owner
+  local suid_data path base odd="" high_bins="" cap_data="" cap_line="" perms owner lookup odd_commands="" count=0
   local suid_tmp="${RUN_LOG}.suid" cap_tmp="${RUN_LOG}.cap" suid_pid cap_pid
   local dangerous_suid="ash awk bash busybox cp dash env find less lua more nano nmap node perl php python python3 ruby sed sh tar tee vi vim"
   local standard_suid="chfn chsh fusermount fusermount3 gpasswd mount newgrp passwd pkexec polkit-agent-helper-1 pppd su sudo umount unix_chkpwd ssh-keysign dbus-daemon-launch-helper"
@@ -593,21 +593,25 @@ collect_suid_and_capabilities() {
   while IFS=$'\t' read -r perms owner path; do
     [[ -n $path && $owner == root:* && ${perms:3:1} =~ [sS] ]] || continue
     base=${path##*/}
-    if [[ $path == /home/* || $path == /tmp/* || $path == /var/tmp/* || $path == /dev/shm/* || $path == /opt/* ]]; then
-      odd+="${odd:+$'\n'}$(file_meta "$path")"
-    elif in_word_list "$base" "$dangerous_suid"; then
+    lookup=$base
+    case "$base" in python[0-9]*) lookup=python ;; perl[0-9]*) lookup=perl ;; ruby[0-9]*) lookup=ruby ;; esac
+    if in_word_list "$lookup" "$dangerous_suid"; then
       high_bins+="${high_bins:+$'\n'}$(file_meta "$path")"
       add_finding HIGH suid "High-leverage SUID binary: $base" \
         "$(file_meta "$path")" \
-        "Review $(gtfo_url_for "$base") and verify ownership, version, effective UID handling, and argument constraints."
-    elif ! in_word_list "$base" "$standard_suid"; then
+        "Check owner, mount nosuid, and $(gtfo_url_for "$lookup") for the SUID behavior." \
+        "$(path_check_commands "$path")"$'\n'"findmnt -T $(shell_quote "$path") -no TARGET,OPTIONS"
+    elif ! in_word_list "$base" "$standard_suid" || [[ $path == /opt/* || $path == /home/* || $path == /tmp/* || $path == /var/tmp/* ]]; then
       odd+="${odd:+$'\n'}$(file_meta "$path")"
+      if ((count < 3)); then odd_commands+="${odd_commands:+$'\n'}$(path_check_commands "$path")"$'\n'"file -- $(shell_quote "$path")"; fi
+      count=$((count + 1))
     fi
   done <<<"$suid_data"
   if [[ -n $odd ]]; then
     add_finding MED suid "Nonstandard or unusually placed root SUID files" \
       "$(limit_text "$odd")" \
-      "Identify package provenance and compare behavior with GTFOBins or vendor documentation."
+      "Identify provenance and behavior. Commands below cover the first three candidates." \
+      "$odd_commands"
   fi
 
   if have getcap; then
@@ -615,15 +619,13 @@ collect_suid_and_capabilities() {
     while IFS= read -r cap_line; do
       [[ -n $cap_line ]] || continue
       if grep -Eqi 'cap_(setuid|setgid|dac_override|dac_read_search|sys_admin|sys_module|sys_ptrace|chown|fowner)' <<<"$cap_line"; then
-        base=${cap_line%%[[:space:]]*}
-        base=${base##*/}
+        path=${cap_line% cap_*}
+        path=${path% =}
+        base=${path##*/}
         add_finding HIGH capabilities "Dangerous Linux capability on $base" \
           "$cap_line" \
-          "Check the binary's intended capability use and its GTFOBins entry; confirm effective/permitted flags."
-      elif grep -Eqi 'cap_net_admin' <<<"$cap_line"; then
-        add_finding MED capabilities "Network-administration capability present" \
-          "$cap_line" \
-          "Assess whether packet capture, namespace, routing, or local-service access broadens the attack surface."
+          "Check effective/permitted capability flags and the binary's supported behavior." \
+          "getcap -v $(shell_quote "$path")"$'\n'"$(path_check_commands "$path")"
       fi
     done <<<"$cap_data"
   else
@@ -633,6 +635,7 @@ collect_suid_and_capabilities() {
 
 collect_secrets_and_user_trails() {
   local env_matches="" env_names="" candidates="" depth root content_hits="" history_hits="" key_hits="" private_keys="" path
+  local history_commands="" key_commands="" content_commands="" config_hits="" config_commands="" count=0
   local -a secret_roots=() content_roots=()
   env_matches=$(env 2>/dev/null | grep -Ei '(^|_)(pass(word)?|passwd|secret|token|api_?key|credential|auth)=' || true)
   if [[ -n $env_matches ]]; then
@@ -641,9 +644,6 @@ collect_secrets_and_user_trails() {
     else
       env_names=$(cut -d= -f1 <<<"$env_matches" | sort -u | sed 's/$/=<redacted>/')
     fi
-    add_finding MED credentials "Credential-like environment variables" \
-      "$env_names" \
-      "Trace where each variable is defined (.profile, service unit, script) and whether it is reusable by a higher-privilege account."
   else
     env_names="No credential-like variable names found."
   fi
@@ -665,31 +665,49 @@ collect_secrets_and_user_trails() {
     fi
   done <<<"$candidates"
   add_section "Readable credential and user-trail candidates" "${candidates:-None found in focused paths.}"
-  if grep -Eqi 'history|\.netrc|\.pgpass' <<<"$candidates"; then
+  while IFS=$'\t' read -r _ _ path; do
+    [[ -r $path && -s $path ]] || continue
+    case "$path" in
+      *history|*/.netrc|*/.pgpass)
+        history_commands+="${history_commands:+$'\n'}tail -n 60 -- $(shell_quote "$path")"
+        ;;
+      */.env|*/wp-config.php|*/config.php|*/settings.py|*/application.properties|*/credentials)
+        config_hits+="${config_hits:+$'\n'}$path"
+        config_commands+="${config_commands:+$'\n'}sed -n '1,100p' -- $(shell_quote "$path")"
+        ;;
+    esac
+  done <<<"$candidates"
+  if [[ -n $history_commands ]]; then
     history_hits=$(grep -Ei 'history|\.netrc|\.pgpass' <<<"$candidates" || true)
     add_finding MED credentials "Readable history or authentication helper files" \
       "$(limit_text "$history_hits")" \
-      "Review only the relevant entries; look for sudo, su, database, backup, and remote-login command trails."
+      "Review sudo, su, backup and database trails for another account or a privileged script." \
+      "$(printf '%s\n' "$history_commands" | head -n 3)"
+  fi
+  if [[ -n $config_hits ]]; then
+    add_finding MED credentials 'Readable application credential/config files' "$config_hits" \
+      'Inspect these files locally for service accounts or credentials relevant to a higher-privilege user.' \
+      "$(printf '%s\n' "$config_commands" | head -n 3)"
   fi
   while IFS= read -r path; do
     [[ -f $path ]] || continue
     key_hits+="${key_hits:+$'\n'}$(file_meta "$path")"
+    key_commands+="${key_commands:+$'\n'}ls -l -- $(shell_quote "$path")"$'\n'"file -- $(shell_quote "$path")"
   done <<<"$private_keys"
   if [[ -n $key_hits ]]; then
     add_finding HIGH credentials "Readable private-key candidate" \
       "$(limit_text "$key_hits")" \
-      "Validate file type, owner, passphrase protection, authorized destinations, and credential reuse."
+      "Confirm file type and ownership, then correlate the account with known lab access." \
+      "$(printf '%s\n' "$key_commands" | head -n 6)"
   fi
 
   if [[ $MODE == full ]]; then
     for root in /var/www /opt /srv; do
       [[ -d $root ]] && content_roots+=("$root")
     done
-    [[ -d /etc ]] && content_roots+=(/etc)
-    [[ -d /home ]] && content_roots+=(/home)
   fi
   if ((${#content_roots[@]})); then
-    content_hits=$(run_limited_quiet find "${content_roots[@]}" -xdev -maxdepth "$((depth + 2))" -type f -readable -size -2M -exec grep -IlE '(pass(word)?|passwd|secret|token|api[_-]?key|credentials)[[:space:]]*[:=]' '{}' + || true)
+    content_hits=$(run_limited_quiet find "${content_roots[@]}" -xdev -maxdepth "$((depth + 2))" \( -name .git -o -name node_modules -o -name .cache -o -name vendor \) -prune -o -type f -readable -size -2M \( -name '*.conf' -o -name '*.ini' -o -name '*.env' -o -name '.env' -o -name '*config*.php' -o -name '*settings*.py' -o -name '*.properties' \) -exec grep -IlE '(pass(word)?|passwd|secret|token|api[_-]?key|credentials)[[:space:]]*[:=]' '{}' + || true)
   fi
   content_hits=$(printf '%s\n' "$content_hits" | sed '/^[[:space:]]*$/d' | sort -u)
   if [[ $MODE == quick ]]; then
@@ -698,14 +716,21 @@ collect_secrets_and_user_trails() {
     add_section "Files containing credential-like assignments (paths only)" "${content_hits:-None found in scanned paths.}"
   fi
   if [[ -n $content_hits ]]; then
+    while IFS= read -r path; do
+      [[ -n $path ]] || continue
+      content_commands+="${content_commands:+$'\n'}sed -n '1,100p' -- $(shell_quote "$path")"
+      count=$((count + 1)); ((count >= 3)) && break
+    done <<<"$content_hits"
     add_finding MED credentials "Readable files contain credential-like assignments" \
       "$(limit_text "$content_hits")" \
-      "Inspect relevant application configs and test credential scope; values remain redacted from this report by default."
+      "Inspect relevant application configs and identify the associated service account." \
+      "$content_commands"
   fi
 }
 
 collect_processes_and_network() {
-  local root_ps proc_secrets="" raw_secrets="" root_writable="" user pid exe listeners routes interfaces loopback=""
+  local root_ps proc_secrets="" raw_secrets="" root_writable="" user pid exe listeners loopback="" commands=""
+  declare -A seen_exes=()
   root_ps=$(ps -eo user:18,pid,ppid,lstart,args --sort=user 2>/dev/null | awk 'NR==1 || $1=="root"' || true)
   add_section "Root process snapshot" "${root_ps:-Process information unavailable.}"
 
@@ -715,12 +740,17 @@ collect_processes_and_network() {
     [[ -n $exe && -f $exe ]] || continue
     if [[ -w $exe && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
       root_writable+="${root_writable:+$'\n'}pid=$pid $(file_meta "$exe")"
+      if [[ -z ${seen_exes[$exe]+x} ]]; then
+        commands+="${commands:+$'\n'}ps -p $pid -o user,pid,args"$'\n'"$(path_check_commands "$exe")"
+        seen_exes[$exe]=1
+      fi
     fi
   done < <(ps -eo user=,pid= 2>/dev/null || true)
   if [[ -n $root_writable ]]; then
     add_finding CRIT processes "Executable of a running root process is writable" \
       "$(limit_text "$root_writable")" \
-      "Confirm executable replacement behavior and service restart conditions; preserve the original binary."
+      "Confirm process identity, executable path and the service that launches it." \
+      "$commands"
   fi
 
   raw_secrets=$(ps -eo user=,pid=,args= 2>/dev/null | grep -Ei '((pass(word)?|passwd|secret|token|api[_-]?key)[[:space:]]*[:=]|--?(password|passwd|secret|token|api[_-]?key)[[:space:]]+)' | grep -v '[g]rep -E' || true)
@@ -729,11 +759,13 @@ collect_processes_and_network() {
     if grep -q '^root[[:space:]]' <<<"$raw_secrets"; then
       add_finding HIGH credentials "Credential-like value in root process arguments/environment" \
         "$(limit_text "$proc_secrets")" \
-        "Observe the process lifecycle and identify the source configuration without exposing values unnecessarily."
+        "Identify the process owner and source configuration." \
+        "ps -eo user,pid,args --sort=user | grep -iE 'password|passwd|secret|token'"
     else
       add_finding MED credentials "Credential-like value in process arguments/environment" \
         "$(limit_text "$proc_secrets")" \
-        "Determine whether the value belongs to another account or privileged local service."
+        "Determine whether the value belongs to another account or privileged local service." \
+        "ps -eo user,pid,args --sort=user | grep -iE 'password|passwd|secret|token'"
     fi
     add_section "Credential-like process data" "$proc_secrets"
   fi
@@ -747,108 +779,14 @@ collect_processes_and_network() {
   fi
   add_section "Listening sockets" "$listeners"
   loopback=$(grep -E '127\.0\.0\.1:|\[?::1\]?:' <<<"$listeners" || true)
-  if [[ -n $loopback ]]; then
-    add_finding MED network "Loopback-only services expand the local attack surface" \
-      "$(limit_text "$loopback")" \
-      "Fingerprint each service locally and correlate it with its process owner and package version."
-  fi
-
-  if have ip; then
-    interfaces=$(run_limited ip -brief address || true)
-    routes=$(run_limited ip route show || true)
-  else
-    interfaces=$(ifconfig -a 2>/dev/null || true)
-    routes=$(route -n 2>/dev/null || true)
-  fi
-  add_section "Interfaces and routes" "$interfaces
-
-$routes"
-
-  local fw=""
-  for exe in /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/nftables.conf; do
-    [[ -r $exe ]] || continue
-    fw+="${fw:+$'\n\n'}--- $exe ---"$'\n'
-    fw+=$(sed -n '1,120p' "$exe" 2>/dev/null || true)
-  done
-  [[ -n $fw ]] && add_section "Readable firewall configuration" "$fw"
-}
-
-collect_storage_and_containers() {
-  local mounts="" fstab="" disks="" sock meta container="" exports="" canonical
-  declare -A seen_sockets=()
-  if have findmnt; then
-    mounts=$(run_limited findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS || true)
-  else
-    mounts=$(mount 2>/dev/null || true)
-  fi
-  [[ -r /etc/fstab ]] && fstab=$(redact_text "$(sed -n '1,160p' /etc/fstab 2>/dev/null)")
-  have lsblk && disks=$(run_limited lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,RO || true)
-  add_section "Filesystems and block devices" "$mounts
-
---- /etc/fstab (redacted) ---
-${fstab:-unavailable}
-
---- block devices ---
-${disks:-lsblk unavailable}"
-
-  if [[ -r /etc/exports ]]; then
-    exports=$(sed -n '1,120p' /etc/exports 2>/dev/null || true)
-    if grep -Eq '(^|[,([:space:]])no_root_squash([,)[:space:]]|$)' <<<"$exports"; then
-      add_finding HIGH nfs "NFS export uses no_root_squash" \
-        "$exports" \
-        "Confirm which client networks can mount the export and whether a privileged file can cross the trust boundary."
-    fi
-  fi
-
-  for sock in /var/run/docker.sock /run/docker.sock /run/containerd/containerd.sock /run/podman/podman.sock /var/lib/lxd/unix.socket; do
-    [[ -e $sock ]] || continue
-    canonical=$(readlink -f "$sock" 2>/dev/null || printf '%s' "$sock")
-    [[ -n ${seen_sockets[$canonical]+x} ]] && continue
-    seen_sockets[$canonical]=1
-    meta=$(file_meta "$sock")
-    container+="${container:+$'\n'}$meta"
-    if [[ -w $sock && $(id -u 2>/dev/null || printf '0') != 0 ]]; then
-      add_finding HIGH containers "Writable container-management socket: $sock" \
-        "$meta" \
-        "Identify the daemon privilege level and whether authorized container operations expose the host filesystem."
-    fi
-  done
-  container+="${container:+$'\n'}systemd-detect-virt: $(systemd-detect-virt 2>/dev/null || printf 'unknown')"
-  if [[ -r /proc/1/cgroup ]]; then
-    container+=$'\n'"PID 1 cgroup: $(tr '\n' ' ' </proc/1/cgroup 2>/dev/null)"
-  fi
-  add_section "Container and virtualization context" "${container:-No common container sockets found.}"
-}
-
-collect_packages() {
-  local packages="" pm="" name version modules=""
-  if have dpkg-query; then
-    pm="dpkg"
-    for name in sudo policykit-1 polkitd snapd docker.io lxd lxc screen tmux exim4 apache2 nginx nfs-kernel-server mysql-server postgresql; do
-      version=$(dpkg-query -W -f='${Status} ${Version}' "$name" 2>/dev/null || true)
-      [[ $version == install\ ok\ installed* ]] && packages+="${packages:+$'\n'}$name ${version#install ok installed }"
-    done
-  elif have rpm; then
-    pm="rpm"
-    for name in sudo polkit snapd docker lxd lxc screen tmux exim httpd nginx nfs-utils mysql-server postgresql-server; do
-      version=$(rpm -q "$name" 2>/dev/null || true)
-      [[ -n $version ]] && packages+="${packages:+$'\n'}$version"
-    done
-  elif have apk; then
-    pm="apk"
-    packages=$(apk info -v 2>/dev/null | grep -E '^(sudo|polkit|docker|lxd|lxc|screen|tmux|exim|apache2|nginx|nfs|mysql|postgresql)-' || true)
-  else
-    pm="unknown"
-  fi
-  add_section "Privilege-relevant package versions" "package manager: $pm
-${packages:-No selected packages identified.}"
 }
 
 print_findings() {
-  local sev i color count=0 total=${#FIND_SEV[@]}
+  local sev i color line evidence count=0 total=${#FIND_SEV[@]}
   printf '\n%s====================================================================%s\n' "$C_BLUE" "$C_RESET"
   printf '%sACTION QUEUE%s  %d prioritized findings\n' "$C_BOLD" "$C_RESET" "$total"
   printf '%s====================================================================%s\n' "$C_BLUE" "$C_RESET"
+  printf '%sCRIT/HIGH = check first | MED = needs context | green = next commands%s\n' "$C_GRAY" "$C_RESET"
   plain_emit ""
   plain_emit "===================================================================="
   plain_emit "ACTION QUEUE - $total prioritized findings"
@@ -863,17 +801,25 @@ print_findings() {
   for sev in CRIT HIGH MED LOW; do
     for ((i=0; i<total; i++)); do
       [[ ${FIND_SEV[$i]} == "$sev" ]] || continue
+      if ((ALL_FINDINGS == 0 && DETAILS == 0 && count >= TOP)); then continue; fi
       count=$((count + 1))
       color=$(severity_color "$sev")
-      printf '\n%s[%s]%s %s%s%s  %s(%s)%s\n' "$color" "$sev" "$C_RESET" "$C_BOLD" "${FIND_TITLE[$i]}" "$C_RESET" "$C_DIM" "${FIND_CAT[$i]}" "$C_RESET"
-      printf '  %sEvidence:%s %s\n' "$C_GRAY" "$C_RESET" "${FIND_EVIDENCE[$i]}"
-      printf '  %sNext:%s     %s\n' "$C_CYAN" "$C_RESET" "${FIND_NEXT[$i]}"
+      printf '\n%s[%d][%s] %s%s\n' "$color" "$count" "$sev" "${FIND_TITLE[$i]}" "$C_RESET"
+      evidence=${FIND_EVIDENCE[$i]}
+      ((DETAILS)) || evidence=$(printf '%s\n' "$evidence" | head -n 3)
+      while IFS= read -r line; do printf '  %s| %s%s\n' "$C_GRAY" "$line" "$C_RESET"; done <<<"$evidence"
+      printf '  Confirm: %s\n' "${FIND_NEXT[$i]}"
+      printf '  %sNext commands (Bash):%s\n' "$C_CYAN" "$C_RESET"
+      while IFS= read -r line; do printf '    %s%s%s\n' "$C_GREEN" "$line" "$C_RESET"; done <<<"${FIND_COMMANDS[$i]}"
       plain_emit ""
       plain_emit "[$sev] ${FIND_TITLE[$i]} (${FIND_CAT[$i]})"
       plain_emit "Evidence: ${FIND_EVIDENCE[$i]}"
       plain_emit "Next: ${FIND_NEXT[$i]}"
     done
   done
+  if ((count < total)); then
+    printf '\n%sShowing %d/%d. Use --all-findings or an HTML/text report for every candidate.%s\n' "$C_YELLOW" "$count" "$total" "$C_RESET"
+  fi
 }
 
 html_escape() {
@@ -894,12 +840,17 @@ count_severity() {
 }
 
 write_html_report() {
-  local target=$1 dir host user os elapsed i sev klass total
+  local target=$1 dir host user uid os elapsed i sev klass total preview extra_evidence
   dir=$(dirname -- "$target")
   mkdir -p -- "$dir" 2>/dev/null || die "cannot create HTML report directory: $dir"
-  host=$(hostname 2>/dev/null || printf 'unknown')
-  user=$(id -un 2>/dev/null || printf 'unknown')
-  os=$(awk -F= '$1=="PRETTY_NAME"{gsub(/^"|"$/, "", $2); print $2}' /etc/os-release 2>/dev/null || printf 'Linux')
+  if ((DEMO)); then
+    host=demo-linux; user=student; uid=1000; os='Synthetic Linux'
+  else
+    host=$(hostname 2>/dev/null || printf 'unknown')
+    user=$(id -un 2>/dev/null || printf 'unknown')
+    uid=$(id -u 2>/dev/null || printf '?')
+    os=$(awk -F= '$1=="PRETTY_NAME"{gsub(/^"|"$/, "", $2); print $2}' /etc/os-release 2>/dev/null || printf 'Linux')
+  fi
   elapsed=$(($(date +%s 2>/dev/null || printf '%s' "$START_EPOCH") - START_EPOCH))
   total=${#FIND_SEV[@]}
   {
@@ -909,14 +860,16 @@ write_html_report() {
 <title>LPE-Scope report</title>
 <style>
 :root{--bg:#09111f;--panel:#111c2e;--panel2:#16243a;--text:#e8eef7;--muted:#9fb0c7;--blue:#4db6ff;--crit:#ff4d6d;--high:#ff9f43;--med:#ffd166;--low:#70e1a1;--line:#263a57}*{box-sizing:border-box}body{margin:0;background:linear-gradient(145deg,#07101d,#0d1930 60%,#10223d);color:var(--text);font:15px/1.55 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}main{max-width:1180px;margin:auto;padding:34px 22px 70px}header{border:1px solid var(--line);border-radius:18px;padding:26px;background:rgba(17,28,46,.94);box-shadow:0 20px 55px #0007}h1{margin:0 0 6px;font-size:30px;letter-spacing:.04em}.accent{color:var(--blue)}.subtitle,.meta{color:var(--muted)}.meta{margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:7px}.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:18px 0}.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px}.stat b{display:block;font-size:25px}.crit b,.badge.crit{color:var(--crit)}.high b,.badge.high{color:var(--high)}.med b,.badge.med{color:var(--med)}.low b,.badge.low{color:var(--low)}section{margin-top:28px}h2{font-size:19px;margin:0 0 12px}.finding{background:var(--panel);border:1px solid var(--line);border-left:5px solid var(--line);border-radius:12px;padding:16px 18px;margin:11px 0}.finding.crit{border-left-color:var(--crit)}.finding.high{border-left-color:var(--high)}.finding.med{border-left-color:var(--med)}.finding.low{border-left-color:var(--low)}.badge{font-weight:800;margin-right:9px}.cat{color:var(--muted);font-size:12px}h3{display:inline;font-size:15px}dl{margin:10px 0 0;display:grid;grid-template-columns:88px 1fr;gap:5px 12px}dt{color:var(--muted)}dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}details{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:10px 0;overflow:hidden}summary{cursor:pointer;padding:14px 17px;background:var(--panel2);font-weight:700}pre{margin:0;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;color:#d5dfed;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace}footer{color:var(--muted);margin-top:28px;font-size:12px}@media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}dl{grid-template-columns:1fr}main{padding:18px 12px 45px}}
+.commands{background:#071321;border:1px solid #305d51;border-radius:8px;margin-top:12px}.commands pre{color:#93efbc;padding:12px 16px}.command-label{color:#93efbc;padding:8px 16px;border-bottom:1px solid #305d51;font-size:12px}.filters{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}button{border:1px solid #4a6483;border-radius:7px;background:#172842;color:#eaf1fb;padding:8px 13px;cursor:pointer}button[aria-pressed=true]{background:#284769;border-color:#54b8ff}.copy{float:right;padding:3px 10px;margin:-2px 0}.meta{overflow-wrap:anywhere}article[hidden]{display:none}
 </style></head><body><main>
 HTML
     printf '<header><h1>LPE-<span class="accent">SCOPE</span></h1><div class="subtitle">Linux privilege-escalation reconnaissance - prioritized, read-only, evidence-first</div>'
     printf '<div class="meta"><div>Target: <b>%s</b></div><div>Context: <b>%s (uid=%s)</b></div><div>OS: <b>%s</b></div><div>Mode: <b>%s</b></div><div>Elapsed: <b>%ss</b></div><div>Run: <b>%s</b></div></div></header>' \
-      "$(html_escape "$host")" "$(html_escape "$user")" "$(id -u 2>/dev/null || printf '?')" "$(html_escape "$os")" "$MODE" "$elapsed" "$RUN_ID"
-    printf '<div class="stats"><div class="stat"><b>%d</b>Total</div><div class="stat crit"><b>%s</b>Critical</div><div class="stat high"><b>%s</b>High</div><div class="stat med"><b>%s</b>Medium</div><div class="stat low"><b>%s</b>Low</div></div>' \
-      "$total" "$(count_severity CRIT)" "$(count_severity HIGH)" "$(count_severity MED)" "$(count_severity LOW)"
-    printf '<section><h2>Action queue</h2>'
+      "$(html_escape "$host")" "$(html_escape "$user")" "$uid" "$(html_escape "$os")" "$MODE" "$elapsed" "$RUN_ID"
+    printf '<style>.stats{grid-template-columns:repeat(4,1fr)}@media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}}</style><div class="stats"><div class="stat"><b>%d</b>Candidates</div><div class="stat crit"><b>%s</b>Critical</div><div class="stat high"><b>%s</b>Check first</div><div class="stat med"><b>%s</b>Possible</div></div>' \
+      "$total" "$(count_severity CRIT)" "$(count_severity HIGH)" "$(count_severity MED)"
+    printf '<section><h2>Action queue</h2><div class="filters"><button data-filter="all" aria-pressed="true">All candidates</button><button data-filter="CRIT">Critical</button><button data-filter="HIGH">High</button><button data-filter="MED">Possible</button></div>'
+    printf '<style>code{font:inherit}.commands pre{font-size:14px;line-height:1.65}.finding h3{overflow-wrap:anywhere}.subtitle{overflow-wrap:anywhere}</style>'
     if ((total == 0)); then
       printf '<div class="finding low">No high-signal findings. Manual review is still required.</div>'
     else
@@ -924,30 +877,65 @@ HTML
         for ((i=0; i<total; i++)); do
           [[ ${FIND_SEV[$i]} == "$sev" ]] || continue
           klass=${sev,,}
-          printf '<article class="finding %s"><span class="badge %s">[%s]</span><h3>%s</h3> <span class="cat">%s</span><dl><dt>Evidence</dt><dd>%s</dd><dt>Next check</dt><dd>%s</dd></dl></article>' \
-            "$klass" "$klass" "$sev" "$(html_escape "${FIND_TITLE[$i]}")" "$(html_escape "${FIND_CAT[$i]}")" \
-            "$(html_escape "${FIND_EVIDENCE[$i]}")" "$(html_escape "${FIND_NEXT[$i]}")"
+          preview=$(printf '%s\n' "${FIND_EVIDENCE[$i]}" | head -n 3)
+          extra_evidence=''
+          if [[ $preview != "${FIND_EVIDENCE[$i]}" ]]; then
+            extra_evidence="<details><summary>All evidence</summary><pre>$(html_escape "${FIND_EVIDENCE[$i]}")</pre></details>"
+          fi
+          printf '<article class="finding %s" data-severity="%s"><span class="badge %s">[%s]</span><h3>%s</h3> <span class="cat">%s</span><dl><dt>Evidence</dt><dd>%s</dd><dt>Confirm</dt><dd>%s</dd></dl>%s<div class="commands"><div class="command-label">NEXT COMMANDS / Bash / manual<button class="copy">Copy</button></div><pre><code>%s</code></pre></div></article>' \
+            "$klass" "$sev" "$klass" "$sev" "$(html_escape "${FIND_TITLE[$i]}")" "$(html_escape "${FIND_CAT[$i]}")" \
+            "$(html_escape "$preview")" "$(html_escape "${FIND_NEXT[$i]}")" "$extra_evidence" "$(html_escape "${FIND_COMMANDS[$i]}")"
         done
       done
     fi
-    printf '</section><section><h2>Evidence notebook</h2>'
+    printf '</section><section><details><summary>Supporting evidence and collection details</summary>'
     for ((i=0; i<${#SECTION_TITLES[@]}; i++)); do
       printf '<details><summary>%02d - %s</summary><pre>%s</pre></details>' "$((i + 1))" \
         "$(html_escape "${SECTION_TITLES[$i]}")" "$(html_escape "${SECTION_BODIES[$i]}")"
     done
-    printf '</section><footer>Generated locally by LPE-Scope %s. No network requests or exploitation actions were performed. Secret values are %s.</footer></main></body></html>\n' \
+    printf '</details></section><footer>LPE-Scope %s. Green commands are suggestions to run manually. Secrets are %s.</footer></main>' \
       "$VERSION" "$([[ $REVEAL_SECRETS == 1 ]] && printf 'included by operator request' || printf 'redacted by default')"
+    cat <<'HTML'
+<script>document.querySelectorAll('[data-filter]').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('[data-filter]').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));document.querySelectorAll('[data-severity]').forEach(x=>x.hidden=b.dataset.filter!=='all'&&x.dataset.severity!==b.dataset.filter)}));document.querySelectorAll('.copy').forEach(b=>b.addEventListener('click',async()=>{const c=b.closest('.commands').querySelector('code');try{await navigator.clipboard.writeText(c.textContent);b.textContent='Copied'}catch(e){const r=document.createRange();r.selectNodeContents(c);getSelection().removeAllRanges();getSelection().addRange(r);b.textContent='Select + Ctrl+C'}}));</script></body></html>
+HTML
   } >"$target" || die "failed to write HTML report: $target"
 }
 
 write_text_report() {
-  local target=$1 dir
+  local target=$1 dir sev i
   dir=$(dirname -- "$target")
   mkdir -p -- "$dir" 2>/dev/null || die "cannot create report directory: $dir"
-  cp -- "$RUN_LOG" "$target" || die "failed to write text report: $target"
+  {
+    printf 'LPE-SCOPE %s / LINUX / OSCP LPE\nACTION QUEUE - %d candidates\n' "$VERSION" "${#FIND_SEV[@]}"
+    for sev in CRIT HIGH MED; do
+      for ((i=0; i<${#FIND_SEV[@]}; i++)); do
+        [[ ${FIND_SEV[$i]} == "$sev" ]] || continue
+        printf '\n[%s] %s\nEvidence: %s\nConfirm: %s\nCommands (Bash; run manually):\n%s\n' "$sev" "${FIND_TITLE[$i]}" "${FIND_EVIDENCE[$i]}" "${FIND_NEXT[$i]}" "${FIND_COMMANDS[$i]}"
+      done
+    done
+    printf '\nSUPPORTING EVIDENCE\n'
+    for ((i=0; i<${#SECTION_TITLES[@]}; i++)); do
+      printf '\n## %s\n%s\n' "${SECTION_TITLES[$i]}" "${SECTION_BODIES[$i]}"
+    done
+  } >"$target" || die "failed to write text report: $target"
+}
+
+demo_data() {
+  add_section 'Synthetic context' 'OS=Demo Linux; Identity=student; password=DemoSecretValue'
+  add_finding HIGH sudo 'Sudo rules worth checking' '(root) NOPASSWD: /usr/bin/find' \
+    'Check RunAs, arguments and the permitted binary behavior.' $'sudo -n -ll\nid'
+  add_finding HIGH capabilities 'Interpreter has cap_setuid' '/opt/lab/python3.11 cap_setuid=ep' \
+    'Verify effective/permitted flags and ownership.' \
+    $'getcap -v /opt/lab/python3.11\nls -l -- /opt/lab/python3.11'
+  add_finding MED credentials 'Readable application config' '/opt/demo app/config.ini' \
+    'Identify the associated service account.' "sed -n '1,100p' -- $(shell_quote '/opt/demo app/config.ini')"
+  add_finding LOW context 'Ordinary inventory noise' 'Normal information' 'No action needed.' 'id'
 }
 
 banner
+if ((DEMO)); then
+  demo_data
+else
 run_phase "identity and sudo" collect_identity
 run_phase "kernel context" collect_kernel
 run_phase "file permissions" collect_critical_permissions
@@ -955,8 +943,7 @@ run_phase "scheduled tasks" collect_scheduled_tasks
 run_phase "SUID and capabilities" collect_suid_and_capabilities
 run_phase "credentials and trails" collect_secrets_and_user_trails
 run_phase "processes and network" collect_processes_and_network
-run_phase "storage and containers" collect_storage_and_containers
-run_phase "package versions" collect_packages
+fi
 TIMING_BODY=$(printf '%s\n' "${PHASE_TIMINGS[@]}")
 add_section "Scan phase timings" "$TIMING_BODY"
 print_findings

@@ -1,105 +1,101 @@
 # LPE-Scope
 
-Readable, single-file Linux and Windows local privilege-escalation reconnaissance for OSCP-style practice labs.
+A compact Linux and Windows LPE reconnaissance helper for OSCP-style labs. Each candidate comes with **priority, evidence, and ready-to-copy next commands**.
 
-LPE-Scope turns host metadata into a short `CRIT / HIGH / MED / LOW` action queue. Each candidate includes evidence and the next manual check, followed by a fuller evidence notebook. It does not exploit a finding or claim that an ACL signal is proof of effective access.
+## v1.1: fewer distractions, useful next steps
 
-> [!IMPORTANT]
-> This is an unofficial learning tool, not an OffSec product and not a statement that the tool is permitted in an exam. Rules change. Check the current [OSCP+ Exam Guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide) and decide for yourself before exam use. The repository is intended primarily for systems you own and authorized labs.
-
-## Tools
-
-| Target | File | Runtime | Reports |
-|---|---|---|---|
-| Linux | `linux/lpe-scope.sh` | Bash 4+ and common GNU userland | terminal, text, standalone HTML |
-| Windows | `windows/lpe-scope.ps1` | Windows PowerShell 5.1+ | terminal, text, JSON, standalone HTML |
-
-Both tools default to a focused quick pass and offer a broader full pass. They make no network requests and execute no exploit. Apart from private temporary data and reports explicitly requested by the operator, they do not create test artifacts or modify target configuration, permissions, services, or tasks.
+- The terminal shows the **top 10 candidates** by default. Raw inventories stay in supporting evidence.
+- **Red / orange:** check first. **Yellow:** a condition still needs checking. **Green:** next commands.
+- Findings for the same Windows service or scheduled task are merged.
+- Normal administrator ACLs, inherit-only ACEs, ordinary PATH entries, standard SUID binaries, and basic inventories do not become action candidates.
+- HTML includes severity filters, copy buttons, and collapsed evidence.
+- All candidates remain available in reports and with `--all-findings` / `-AllFindings`.
+- Suggestions are displayed, never executed automatically.
 
 ## Quick start
 
-Linux:
+Linux (Bash 4+):
 
 ```bash
-chmod +x linux/lpe-scope.sh
-./linux/lpe-scope.sh
-
-./linux/lpe-scope.sh --full \
-  --report /tmp/lpe-scope.txt \
-  --html /tmp/lpe-scope.html
+bash linux/lpe-scope.sh --color always
+bash linux/lpe-scope.sh --full --html /tmp/lpe.html --report /tmp/lpe.txt
 ```
 
-Windows:
+Windows (Windows PowerShell 5.1+):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\lpe-scope.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\lpe-scope.ps1 -Color Always
 
-powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\lpe-scope.ps1 `
-  -Mode Full `
-  -TextReport .\lpe-scope.txt `
-  -HtmlReport .\lpe-scope.html `
-  -JsonReport .\lpe-scope.json
+.\windows\lpe-scope.ps1 -Mode Full -HtmlReport .\lpe.html -JsonReport .\lpe.json
 ```
 
-Offline Windows UI/report demo using synthetic data:
+Force color in a remote shell with `--color always` / `-Color Always`. Use `--no-color` / `-NoColor` for plain output.
+
+| Display | Linux | Windows |
+|---|---|---|
+| Top N candidates | `--top 5` | `-Top 5` |
+| Every candidate | `--all-findings` | `-AllFindings` |
+| Full supporting evidence | `--details` | `-Details` |
+| Synthetic demo | `--demo` | `-Demo` |
+| HTML report | `--html report.html` | `-HtmlReport report.html` |
+| Text report | `--report report.txt` | `-TextReport report.txt` |
+| JSON report | — | `-JsonReport report.json` |
+
+## Example candidate
+
+```text
+[1][HIGH] Service candidate: DemoUpdater
+  | Context=Account=LocalSystem
+  | Object=C:\Program Files\Demo App
+  | Allow=Sid=S-1-5-32-545 Type=Allow Rights=Modify
+  Confirm: Check the account, consumed path, permissions and trigger.
+  Next commands (PowerShell):
+    sc.exe qc 'DemoUpdater'
+    sc.exe sdshow 'DemoUpdater'
+    Get-Acl -LiteralPath 'C:\Program Files\Demo App' | Format-List Owner,AccessToString
+```
+
+## Focus
+
+The selection follows the Linux and Windows privilege-escalation topics in OffSec's [OSCP+ Body of knowledge](https://help.offsec.com/hc/en-us/articles/38543335188756-OSCP-Body-of-knowledge). It is a practical LPE focus, not a prediction of every possible exam machine.
+
+**Linux:** sudo rules, critical file permissions, cron/systemd consumers, unusual or useful SUID binaries, capabilities, readable application configs and user trails, writable root-process executables. OS/kernel/build and local listeners remain supporting context.
+
+**Windows:** current token privileges, services and referenced files/directories, unquoted service paths with a relevant ACL signal, scheduled tasks, installer policy, Winlogon and unattended-file clues, PowerShell history. OS/build and local listeners remain supporting context.
+
+Removed from collection: broad driver/signature inventories, installed-software inventories, generic autorun/PATH ACL sweeps, storage/mount inventories, container/socket surveys, network routes/firewall inventories, and kernel-module/hardening dumps. These subjects are not declared universally irrelevant; they are outside this tool's focused scan.
+
+## Interpreting candidates
+
+`CRIT` and `HIGH` identify stronger observed conditions. `MED` means a prerequisite or privileged consumer still needs confirmation. Pure `LOW` information stays out of the action queue.
+
+ACL matches are signals, not proof of effective access. Disabled/deny-only groups do not supply allow rights; applicable deny entries reduce confidence. Commands inspect the specific service, task, or path. They do not automatically replace binaries, alter policy, restart services, or execute exploits.
+
+Windows JSON schema `lpe-scope-oscp-v2` adds `Commands` to each finding. Terminal limits never truncate report candidates.
+
+## Local demos and tests
+
+```bash
+bash linux/lpe-scope.sh --demo --html linux-demo.html
+bash tests/test-linux.sh
+```
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\lpe-scope.ps1 `
-  -Demo -HtmlReport .\demo.html -JsonReport .\demo.json
+.\windows\lpe-scope.ps1 -Demo -HtmlReport windows-demo.html
+.\tests\Test-WindowsLpeScope.ps1
 ```
 
-## What Windows checks
+Tests use synthetic data: no live target scans. They cover compact output, colors, complete reports, commands, grouping, ACL filtering, quoting, HTML escaping and redaction.
 
-- OS/build, current identity, integrity level, group SIDs, and high-value token privileges
-- UAC policy and both `AlwaysInstallElevated` policy locations
-- privileged services, executable/directory ACL signals, service registry ACL signals, and unquoted paths
-- privileged scheduled-task actions and referenced artifact/directory ACL signals
-- machine `Run` / `RunOnce`, common Startup, and machine `PATH` trust boundaries
-- unattended-file metadata, Winlogon value names, PowerShell-history metadata, Credential Manager references, and credential-like environment-variable names
-- driver metadata and signatures in full mode
-- loopback listeners and uninstall-registry software inventory
+## Guides and references
 
-The Windows collector deliberately avoids `Win32_Product`, credential value collection, file-content searches, payload generation, write tests, service/task triggers, and remote requests.
+- [Linux guide / 日本語](docs/linux-ja.md)
+- [Windows guide / 日本語](docs/windows-ja.md)
+- [Changes](CHANGELOG.md)
+- Microsoft: [Win32_Service](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-service), [Get-ScheduledTask](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/get-scheduledtask), [AlwaysInstallElevated](https://learn.microsoft.com/en-us/windows/win32/msi/alwaysinstallelevated)
 
-## Reading results
+No network requests or automatic exploitation. Requested reports and private temporary buffers are the tool's file outputs. Suggested content-review commands may display credentials when you choose to run them; review those locally.
 
-- `CRIT`: several important conditions are visible, but manual confirmation is still required.
-- `HIGH`: strong escalation candidate worth checking first.
-- `MED`: plausible candidate with missing context or a required precondition.
-- `LOW`: context that may become useful when correlated with another observation.
+Unofficial and not affiliated with OffSec. Exam use is governed by the current [OSCP+ Exam Guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide).
 
-ACL matches are intentionally called **signals**. An allow ACE can be neutralized by deny ACEs, integrity levels, ownership, inheritance, path resolution, or a different runtime identity. Confirm the exact privileged consumer and effective access manually.
-
-## Safety model
-
-- no network requests
-- no exploit or payload execution
-- no service, task, installer, device, or IPC trigger
-- no permission, registry, policy, or configuration changes
-- no writable-test files placed in candidate directories
-- credential values and candidate file contents excluded from Windows reports
-- credential-like strings sanitized before Windows evidence is retained
-- Linux secrets redacted by default; `--reveal-secrets` is an explicit operator choice
-
-Requested report files are the only persistent Windows output. Read-only commands may still be logged by the target's auditing controls.
-
-## Documentation
-
-- [Windows guide (Japanese)](docs/windows-ja.md)
-- [Linux guide (Japanese)](docs/linux-ja.md)
-- [Security policy](SECURITY.md)
-
-## Technical references
-
-- Microsoft: [Win32_Service class](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-service)
-- Microsoft: [Get-ScheduledTask](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/get-scheduledtask)
-- Microsoft: [AlwaysInstallElevated policy](https://learn.microsoft.com/en-us/windows/win32/msi/alwaysinstallelevated)
-- Microsoft: [Security descriptors](https://learn.microsoft.com/en-us/windows/desktop/SecAuthZ/security-descriptors)
-
-## 日本語概要
-
-Linux版とWindows版を同じ優先度・証跡・次の確認事項という形式に揃えた、OSCP形式の練習環境向けLPE偵察ツールです。自動exploitではなく、手作業で相関確認する対象を短く整理することに重点を置いています。試験での利用可否を保証するものではないため、受験時は必ずその時点のOffSec公式ルールを確認してください。
-
-## License
-
-[MIT](LICENSE)
+[MIT License](LICENSE) · [Security policy](SECURITY.md)

@@ -29,9 +29,9 @@ try {
     $htmlPath = Join-Path $testRoot 'report.html'
     $jsonPath = Join-Path $testRoot 'report.json'
 
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
-        -Demo -Quiet -NoColor `
-        -TextReport $textPath -HtmlReport $htmlPath -JsonReport $jsonPath
+    $console = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+        -Demo -Top 1 -Color Always `
+        -TextReport $textPath -HtmlReport $htmlPath -JsonReport $jsonPath) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "Demo process exited with code $LASTEXITCODE"
     }
@@ -64,6 +64,19 @@ try {
     if (@($report.Findings).Count -lt 1) {
         throw 'Demo report contains no prioritized findings.'
     }
+    if ($console -notmatch 'Showing 1/2' -or $console -match '\[2\]\[MED\]') { throw 'Top limit did not produce a compact console.' }
+    if (-not $console.Contains([string][char]27)) { throw 'Forced ANSI color was not emitted.' }
+    if ($console -match '\[01\]' -or $allOutput -match 'Ordinary inventory noise') { throw 'Informational noise leaked into candidates.' }
+    if (@($report.Findings).Count -ne 2) { throw 'Top limit incorrectly truncated the complete report.' }
+    foreach ($finding in $report.Findings) {
+        if (@($finding.Commands).Count -eq 0) { throw 'Candidate has no next commands.' }
+        foreach ($command in $finding.Commands) {
+            $commandTokens = $null; $commandErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseInput($command, [ref]$commandTokens, [ref]$commandErrors) | Out-Null
+            if ($commandErrors.Count) { throw "Invalid generated command: $command" }
+        }
+    }
+    if ($html -notmatch 'data-filter="HIGH"' -or $html -notmatch 'NEXT COMMANDS / PowerShell') { throw 'HTML filters or command blocks are missing.' }
     foreach ($field in @('NetworkRequests', 'TargetMutations', 'ServicesChanged', 'TasksTriggered', 'InstallersExecuted', 'ExploitsExecuted', 'SecretsRetained')) {
         if ([int]$report.SafetyStats.$field -ne 0) {
             throw "Safety counter is non-zero: $field=$($report.SafetyStats.$field)"
@@ -73,10 +86,14 @@ try {
         throw "Unexpected output count: $($report.SafetyStats.OutputFilesWritten)"
     }
 
-    Write-Host 'Windows AST, demo, report, safety-counter, and redaction tests: PASS' -ForegroundColor Green
+    & (Join-Path $PSScriptRoot 'Test-WindowsCandidates.ps1')
+    Write-Host 'Windows report, compact view, ANSI, commands, filtering and redaction tests: PASS' -ForegroundColor Green
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {
-        Remove-Item -LiteralPath $testRoot -Recurse -Force
+        $resolvedTestRoot = (Resolve-Path -LiteralPath $testRoot).Path
+        $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+        if (-not $resolvedTestRoot.StartsWith($tempBase, [StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Leaf $resolvedTestRoot) -notlike 'lpe-scope-test-*') { throw 'Refusing cleanup outside the test directory.' }
+        Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force
     }
 }

@@ -32,6 +32,12 @@ param(
     [int]$MaxItems = 80,
 
     [switch]$NoColor,
+    [ValidateSet('Auto', 'Always', 'Never')]
+    [string]$Color = 'Auto',
+    [ValidateRange(1, 1000)]
+    [int]$Top = 10,
+    [switch]$Details,
+    [switch]$AllFindings,
     [switch]$Quiet,
     [switch]$Demo,
     [switch]$Version
@@ -40,7 +46,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:ToolVersion = '1.0.0'
+$script:ToolVersion = '1.1.0'
 if ($Version) {
     Write-Output "LPE-Scope Windows $($script:ToolVersion)"
     return
@@ -62,8 +68,11 @@ $script:Sections = New-Object 'System.Collections.Generic.List[object]'
 $script:Findings = New-Object 'System.Collections.Generic.List[object]'
 $script:Errors = New-Object 'System.Collections.Generic.List[object]'
 $script:FindingKeys = @{}
+$script:FindingGroups = @{}
+$script:SuppressedFindings = 0
 $script:AclCache = @{}
 $script:CurrentSidSet = @{}
+$script:DenySidSet = @{}
 $script:Stats = [ordered]@{
     ChecksRun          = 0
     NetworkRequests    = 0
@@ -79,23 +88,32 @@ $script:Stats = [ordered]@{
 function Write-Ui {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
-        [ValidateSet('Normal', 'Header', 'Critical', 'High', 'Medium', 'Low', 'Muted')]
+        [ValidateSet('Normal', 'Header', 'Critical', 'High', 'Medium', 'Low', 'Muted', 'Command')]
         [string]$Level = 'Normal'
     )
-    if ($NoColor) {
+    if ($NoColor -or $Color -eq 'Never' -or ($Color -eq 'Auto' -and $env:NO_COLOR)) {
         Write-Host $Text
         return
     }
-    $color = switch ($Level) {
+    if ($Color -eq 'Always') {
+        $code = switch ($Level) {
+            'Critical' { '1;31' } 'High' { '38;5;208' } 'Medium' { '1;33' }
+            'Command' { '1;32' } 'Header' { '1;36' } 'Muted' { '90' } default { '37' }
+        }
+        Write-Host ("{0}[{1}m{2}{0}[0m" -f [char]27, $code, $Text)
+        return
+    }
+    $consoleColor = switch ($Level) {
         'Header'   { 'Cyan' }
         'Critical' { 'Red' }
         'High'     { 'DarkYellow' }
         'Medium'   { 'Yellow' }
         'Low'      { 'Green' }
         'Muted'    { 'DarkGray' }
+        'Command'  { 'Green' }
         default    { 'Gray' }
     }
-    Write-Host $Text -ForegroundColor $color
+    Write-Host $Text -ForegroundColor $consoleColor
 }
 
 function Sanitize-Text {
@@ -144,11 +162,29 @@ function Add-Section {
         Title = $Title
         Lines = $limited
     })
-    if (-not $Quiet) {
+    if ($Details -and -not $Quiet) {
         Write-Ui -Text ''
         Write-Ui -Text ("[{0:D2}] {1}" -f $script:Sections.Count, $Title) -Level Header
         foreach ($line in $limited) { Write-Ui -Text ("  {0}" -f $line) }
     }
+}
+
+function Quote-PowerShellLiteral {
+    param([string]$Value)
+    # Metadata remains one literal argument, even if it contains quotes or $().
+    return "'" + $Value.Replace("'", "''") + "'"
+}
+
+function Get-ServiceCheckCommands {
+    param([string]$Name)
+    $literal = Quote-PowerShellLiteral $Name
+    return @("sc.exe qc $literal", "sc.exe sdshow $literal")
+}
+
+function Get-TaskCheckCommands {
+    param([string]$Name, [string]$Path)
+    $query = "Get-ScheduledTask -TaskName $(Quote-PowerShellLiteral ([Management.Automation.WildcardPattern]::Escape($Name))) -TaskPath $(Quote-PowerShellLiteral ([Management.Automation.WildcardPattern]::Escape($Path)))"
+    return @("$query | Select-Object -ExpandProperty Principal", "$query | Select-Object -ExpandProperty Actions")
 }
 
 function Add-Finding {
@@ -159,19 +195,44 @@ function Add-Finding {
         [Parameter(Mandatory = $true)][string]$Category,
         [Parameter(Mandatory = $true)][string]$Title,
         [Parameter(Mandatory = $true)][string]$Evidence,
-        [Parameter(Mandatory = $true)][string]$NextCheck
+        [Parameter(Mandatory = $true)][string]$NextCheck,
+        [string[]]$Commands = @(),
+        [string]$GroupKey = ''
     )
+    if ($Severity -eq 'LOW') { $script:SuppressedFindings++; return }
+    if ($Commands.Count -eq 0) {
+        $Commands = switch ($Category) {
+            'token' { @('whoami /priv', 'whoami /groups') }
+            'installer-policy' { @(
+                "reg.exe query 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer' /v AlwaysInstallElevated",
+                "reg.exe query 'HKCU\SOFTWARE\Policies\Microsoft\Windows\Installer' /v AlwaysInstallElevated") }
+            default { @() }
+        }
+    }
+    if ($Commands.Count -eq 0) { return }
     $safeEvidence = Sanitize-Text $Evidence
     $key = "$Severity|$Category|$Title|$safeEvidence"
     if ($script:FindingKeys.ContainsKey($key)) { return }
     $script:FindingKeys[$key] = $true
-    [void]$script:Findings.Add([pscustomobject][ordered]@{
+    $safeCommands = @($Commands | ForEach-Object { Sanitize-Text $_ } | Select-Object -Unique)
+    if ($GroupKey -and $script:FindingGroups.ContainsKey($GroupKey)) {
+        $existing = $script:FindingGroups[$GroupKey]
+        $rank = @{ CRIT=0; HIGH=1; MED=2; LOW=3 }
+        if ($rank[$Severity] -lt $rank[$existing.Severity]) { $existing.Severity = $Severity }
+        $existing.Evidence += "`n`n" + $safeEvidence
+        $existing.Commands = @(@($existing.Commands) + $safeCommands | Select-Object -Unique)
+        return
+    }
+    $finding = [pscustomobject][ordered]@{
         Severity  = $Severity
         Category  = Sanitize-Text $Category
         Title     = Sanitize-Text $Title
         Evidence  = $safeEvidence
         NextCheck = Sanitize-Text $NextCheck
-    })
+        Commands  = $safeCommands
+    }
+    [void]$script:Findings.Add($finding)
+    if ($GroupKey) { $script:FindingGroups[$GroupKey] = $finding }
 }
 
 function Invoke-Check {
@@ -212,8 +273,12 @@ function Collect-SystemAndToken {
         Get-CimInstance -ClassName Win32_OperatingSystem -Property Caption, Version, BuildNumber, OSArchitecture, LastBootUpTime
     }
     $versionInfo = Invoke-Check -Name 'Windows version registry' -ScriptBlock {
-        Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' `
-            -Name ProductName, DisplayVersion, CurrentBuildNumber, UBR, EditionID, InstallationType
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $metadata = @{}
+        foreach ($name in @('ProductName', 'DisplayVersion', 'CurrentBuildNumber', 'UBR', 'EditionID', 'InstallationType')) {
+            $metadata[$name] = Get-ItemPropertyValue -LiteralPath $key -Name $name -ErrorAction SilentlyContinue
+        }
+        [pscustomobject]$metadata
     }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -221,11 +286,16 @@ function Collect-SystemAndToken {
     if ($identity.User) {
         [void]$sids.Add($identity.User.Value)
         $script:CurrentSidSet[$identity.User.Value] = $true
+        $script:DenySidSet[$identity.User.Value] = $true
     }
     foreach ($group in @($identity.Groups)) {
         try {
             [void]$sids.Add($group.Value)
-            $script:CurrentSidSet[$group.Value] = $true
+            $script:DenySidSet[$group.Value] = $true
+            # IsInRole excludes deny-only/disabled groups from allow-ACE matching.
+            if ($principal.IsInRole($group) -and $group.Value -notin @('S-1-5-32-544', 'S-1-5-18')) {
+                $script:CurrentSidSet[$group.Value] = $true
+            }
         }
         catch { }
     }
@@ -336,13 +406,15 @@ function Get-AclSignal {
         $script:AclCache[$key] = $empty
         return $empty
     }
-    $broad = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546')
     $allow = New-Object 'System.Collections.Generic.List[string]'
     $deny = New-Object 'System.Collections.Generic.List[string]'
     foreach ($rule in @($acl.Access)) {
         try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
         catch { $sid = [string]$rule.IdentityReference }
-        if (-not (($broad -contains $sid) -or $script:CurrentSidSet.ContainsKey($sid))) { continue }
+        $isDeny = ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny)
+        if ($isDeny) { if (-not $script:DenySidSet.ContainsKey($sid)) { continue } }
+        elseif (-not $script:CurrentSidSet.ContainsKey($sid)) { continue }
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
         $rights = if ($Kind -eq 'Registry') { [string]$rule.RegistryRights } else { [string]$rule.FileSystemRights }
         if ($rights -notmatch '(?i)Write|Modify|FullControl|Delete|Create|Append|ChangePermissions|TakeOwnership|SetValue') { continue }
         $line = "Sid=$sid Type=$($rule.AccessControlType) Rights=$rights Inherited=$($rule.IsInherited)"
@@ -362,9 +434,10 @@ function Get-AclSignal {
 
 function Format-AclSignal {
     param([Parameter(Mandatory = $true)][object]$Signal)
-    $lines = @("Object=$($Signal.Path)", "Owner=$($Signal.Owner)", "State=$($Signal.State)")
+    $lines = @("Object=$($Signal.Path)")
     foreach ($line in @($Signal.Allow)) { $lines += "Allow=$line" }
     foreach ($line in @($Signal.Deny)) { $lines += "Deny=$line" }
+    $lines += @("Owner=$($Signal.Owner)", "State=$($Signal.State)")
     return ($lines -join "`n")
 }
 
@@ -374,12 +447,18 @@ function Add-AclFinding {
         [Parameter(Mandatory = $true)][string]$Title,
         [Parameter(Mandatory = $true)][object]$Signal,
         [Parameter(Mandatory = $true)][string]$Context,
-        [ValidateSet('CRIT', 'HIGH', 'MED', 'LOW')][string]$Severity = 'HIGH'
+        [ValidateSet('CRIT', 'HIGH', 'MED', 'LOW')][string]$Severity = 'HIGH',
+        [string[]]$ContextCommands = @(),
+        [string]$GroupKey = ''
     )
     if (@($Signal.Allow).Count -eq 0) { return }
+    if (@($Signal.Deny).Count -gt 0) { $Severity = 'MED' }
+    $literal = Quote-PowerShellLiteral $Signal.Path
+    $commands = @($ContextCommands) + @("Get-Acl -LiteralPath $literal | Format-List Owner,AccessToString")
     Add-Finding -Severity $Severity -Category $Category -Title $Title `
-        -Evidence ((Format-AclSignal -Signal $Signal) + "`nContext=$Context") `
-        -NextCheck 'Verify exact effective access, deny ACEs, integrity level, trigger conditions, and that the privileged consumer uses this same object.'
+        -Evidence ("Context=$Context`n" + (Format-AclSignal -Signal $Signal)) `
+        -NextCheck 'Check the account, exact consumed path, allow/deny rights, and available trigger.' `
+        -Commands $commands -GroupKey $GroupKey
 }
 
 function Expand-CommandPath {
@@ -419,52 +498,54 @@ function Collect-Services {
     $lines = New-Object 'System.Collections.Generic.List[string]'
     foreach ($service in @($services | Sort-Object Name)) {
         if (-not (Test-PrivilegedServiceAccount -Account $service.StartName)) { continue }
+        $serviceCommands = @(Get-ServiceCheckCommands $service.Name)
+        $groupKey = "service:$($service.Name)"
         $image = Expand-CommandPath -CommandLine $service.PathName
         [void]$lines.Add("Service=$($service.Name) Account=$($service.StartName) Mode=$($service.StartMode) State=$($service.State) Image=$image")
         $inspect = ($Mode -eq 'Full') -or ($service.StartMode -eq 'Auto') -or ($service.State -eq 'Running')
         if (-not $inspect -or -not $image -or -not (Test-SafeLocalPath -Path $image)) { continue }
         if (Test-Path -LiteralPath $image -PathType Leaf) {
             $fileAcl = Get-AclSignal -Path $image
-            Add-AclFinding -Category 'service' -Title "Privileged service image has a write-like ACL signal: $($service.Name)" `
-                -Signal $fileAcl -Context "Account=$($service.StartName); Mode=$($service.StartMode); State=$($service.State)"
+            Add-AclFinding -Category 'service' -Title "Service candidate: $($service.Name)" `
+                -Signal $fileAcl -Context "Account=$($service.StartName); Mode=$($service.StartMode); State=$($service.State)" `
+                -ContextCommands $serviceCommands -GroupKey $groupKey
         }
         $parent = Split-Path -Parent $image
         if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
             $parentAcl = Get-AclSignal -Path $parent
-            Add-AclFinding -Category 'service' -Title "Privileged service directory has a write-like ACL signal: $($service.Name)" `
-                -Signal $parentAcl -Context "Image=$image; Account=$($service.StartName)"
+            Add-AclFinding -Category 'service' -Title "Service candidate: $($service.Name)" `
+                -Signal $parentAcl -Context "Image=$image; Account=$($service.StartName)" `
+                -ContextCommands $serviceCommands -GroupKey $groupKey
         }
         $unquoted = @(Get-UnquotedCandidates -RawCommand $service.PathName -ImagePath $image)
         if ($unquoted.Count -gt 0) {
             $controlledCandidates = New-Object 'System.Collections.Generic.List[string]'
+            $candidateCommands = @($serviceCommands)
             foreach ($candidate in $unquoted) {
                 $candidateParent = Split-Path -Parent $candidate
                 if ($candidateParent -and (Test-Path -LiteralPath $candidateParent -PathType Container)) {
                     $signal = Get-AclSignal -Path $candidateParent
                     if (@($signal.Allow).Count -gt 0) {
                         [void]$controlledCandidates.Add("Candidate=$candidate`n$(Format-AclSignal $signal)")
+                        $candidateCommands += "Get-Acl -LiteralPath $(Quote-PowerShellLiteral $candidateParent) | Format-List Owner,AccessToString"
                     }
                 }
             }
             if ($controlledCandidates.Count -gt 0) {
                 Add-Finding -Severity 'HIGH' -Category 'unquoted-service-path' `
-                    -Title "Unquoted privileged service path plus write-like directory ACL: $($service.Name)" `
+                    -Title "Service candidate: $($service.Name)" `
                     -Evidence ("RawPath=$(Sanitize-Text $service.PathName)`n" + ($controlledCandidates.ToArray() -join "`n")) `
-                    -NextCheck 'Confirm the exact SCM candidate resolution order and effective create/replace rights. Do not create a file until an authorized disposable lab validation.'
-            }
-            else {
-                Add-Finding -Severity 'MED' -Category 'unquoted-service-path' `
-                    -Title "Unquoted privileged service path: $($service.Name)" `
-                    -Evidence "RawPath=$(Sanitize-Text $service.PathName); Candidates=$($unquoted -join ', ')" `
-                    -NextCheck 'Check each candidate parent with effective-access tooling and confirm the service can be triggered under the observed account.'
+                    -NextCheck 'Confirm candidate resolution order, effective create/replace rights, and service trigger rights.' `
+                    -Commands $candidateCommands -GroupKey $groupKey
             }
         }
         if ($Mode -eq 'Full' -and $image -notlike "$env:windir\*") {
             $serviceKey = "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$($service.Name)"
             if (Test-Path -LiteralPath $serviceKey) {
                 $keyAcl = Get-AclSignal -Path $serviceKey -Kind Registry
-                Add-AclFinding -Category 'service-registry' -Title "Service registry key has a write-like ACL signal: $($service.Name)" `
-                    -Signal $keyAcl -Context "Account=$($service.StartName); Image=$image"
+                Add-AclFinding -Category 'service-registry' -Title "Service candidate: $($service.Name)" `
+                    -Signal $keyAcl -Context "Account=$($service.StartName); Image=$image" `
+                    -ContextCommands $serviceCommands -GroupKey $groupKey
             }
         }
     }
@@ -492,35 +573,42 @@ function Collect-ScheduledTasks {
     $tasks = Invoke-Check -Name 'Get-ScheduledTask' -ScriptBlock { Get-ScheduledTask }
     $lines = New-Object 'System.Collections.Generic.List[string]'
     foreach ($task in @($tasks)) {
+        if ($null -eq $task) { continue }
         $userId = [string]$task.Principal.UserId
         $runLevel = [string]$task.Principal.RunLevel
         $privileged = ($userId -match '^(?i)(SYSTEM|S-1-5-18|NT AUTHORITY\\SYSTEM)$') -or ($runLevel -eq 'Highest')
         if (-not $privileged) { continue }
         foreach ($action in @($task.Actions)) {
+            if (-not $action.PSObject.Properties['Execute']) { continue }
+            $taskCommands = @(Get-TaskCheckCommands -Name $task.TaskName -Path $task.TaskPath)
+            $groupKey = "task:$($task.TaskPath)$($task.TaskName)"
             $paths = @(Get-TaskPaths -Execute ([string]$action.Execute) -Arguments ([string]$action.Arguments))
             if ($Mode -eq 'Quick' -and $task.TaskPath -like '\Microsoft\Windows\*') {
                 $outsideWindows = @($paths | Where-Object { $_ -notlike "$env:windir\*" })
                 if ($outsideWindows.Count -eq 0) { continue }
             }
             [void]$lines.Add("Task=$($task.TaskPath)$($task.TaskName) Principal=$userId RunLevel=$runLevel Execute=$($action.Execute)")
-            if ($paths.Count -eq 0 -and $action.Execute) {
+            if ($paths.Count -eq 0 -and $action.Execute -and $task.TaskPath -notlike '\Microsoft\Windows\*') {
                 Add-Finding -Severity 'MED' -Category 'scheduled-task' `
                     -Title "Privileged task has a relative or unresolved action: $($task.TaskName)" `
                     -Evidence "Task=$($task.TaskPath)$($task.TaskName); Principal=$userId; Execute=$(Sanitize-Text $action.Execute)" `
-                    -NextCheck 'Resolve the Windows working directory, PATH, COM handler, and exact action object; confirm a user-controlled search location.'
+                    -NextCheck 'Inspect WorkingDirectory and the action arguments; confirm a writable search location used by this task.' `
+                    -Commands $taskCommands -GroupKey $groupKey
             }
             foreach ($path in $paths) {
                 if (-not (Test-SafeLocalPath -Path $path)) { continue }
                 if (Test-Path -LiteralPath $path -PathType Leaf) {
                     $fileAcl = Get-AclSignal -Path $path
-                    Add-AclFinding -Category 'scheduled-task' -Title "Privileged task artifact has a write-like ACL signal: $($task.TaskName)" `
-                        -Signal $fileAcl -Context "Principal=$userId; RunLevel=$runLevel; Task=$($task.TaskPath)$($task.TaskName)"
+                    Add-AclFinding -Category 'scheduled-task' -Title "Scheduled task candidate: $($task.TaskName)" `
+                        -Signal $fileAcl -Context "Principal=$userId; RunLevel=$runLevel; Task=$($task.TaskPath)$($task.TaskName)" `
+                        -ContextCommands $taskCommands -GroupKey $groupKey
                 }
                 $parent = Split-Path -Parent $path
                 if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
                     $parentAcl = Get-AclSignal -Path $parent
-                    Add-AclFinding -Category 'scheduled-task' -Title "Privileged task directory has a write-like ACL signal: $($task.TaskName)" `
-                        -Signal $parentAcl -Context "Artifact=$path; Principal=$userId"
+                    Add-AclFinding -Category 'scheduled-task' -Title "Scheduled task candidate: $($task.TaskName)" `
+                        -Signal $parentAcl -Context "Artifact=$path; Principal=$userId" `
+                        -ContextCommands $taskCommands -GroupKey $groupKey
                 }
             }
         }
@@ -554,90 +642,12 @@ function Collect-Policies {
         Add-Finding -Severity 'CRIT' -Category 'installer-policy' `
             -Title 'AlwaysInstallElevated is enabled in both HKLM and HKCU' `
             -Evidence 'HKLM=1; HKCU=1; no MSI was created or executed.' `
-            -NextCheck 'Verify the effective policy on the exact lab build. If validation is allowed, use a disposable snapshot and a harmless protected canary rather than a shell payload.'
+            -NextCheck 'Confirm that both policy values are 1 in the current user session.'
     }
     if ($values.EnableLUA -eq 0) {
         Add-Finding -Severity 'LOW' -Category 'uac-policy' -Title 'UAC is disabled' -Evidence 'EnableLUA=0' `
             -NextCheck 'Interpret filtered-administrator findings carefully; UAC state changes the starting boundary but does not itself prove standard-user LPE.'
     }
-}
-
-function Collect-Autoruns {
-    $keys = @(
-        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
-        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
-        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run',
-        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
-    )
-    $lines = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($key in $keys) {
-        if (-not (Test-Path -LiteralPath $key)) { continue }
-        $item = Invoke-Check -Name "Autorun key names: $key" -ScriptBlock { Get-Item -LiteralPath $key }
-        if ($item) { [void]$lines.Add("Key=$key ValueNames=$(@($item.Property) -join ',')") }
-        $signal = Get-AclSignal -Path $key -Kind Registry
-        Add-AclFinding -Category 'autorun-registry' -Title 'Machine autorun key has a write-like ACL signal' `
-            -Signal $signal -Context 'Machine Run/RunOnce processing at interactive logon'
-    }
-    $commonStartup = [Environment]::GetFolderPath('CommonStartup')
-    $userStartup = [Environment]::GetFolderPath('Startup')
-    foreach ($folder in @($commonStartup, $userStartup)) {
-        if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
-        $names = Invoke-Check -Name "Startup folder names: $folder" -ScriptBlock {
-            Get-ChildItem -LiteralPath $folder -File -Force | Select-Object -ExpandProperty Name
-        }
-        [void]$lines.Add("Folder=$folder Files=$(@($names) -join ',')")
-    }
-    if ($commonStartup -and (Test-Path -LiteralPath $commonStartup -PathType Container)) {
-        $startupAcl = Get-AclSignal -Path $commonStartup
-        Add-AclFinding -Category 'startup-folder' -Title 'Common Startup folder has a write-like ACL signal' `
-            -Signal $startupAcl -Context 'All-users interactive logon startup'
-    }
-    Add-Section -Title 'Machine autorun surfaces (value names only)' -Lines $lines.ToArray()
-}
-
-function Get-NearestExistingParent {
-    param([string]$Path)
-    $candidate = $Path
-    while ($candidate) {
-        if (Test-Path -LiteralPath $candidate -PathType Container) { return $candidate }
-        $parent = Split-Path -Parent $candidate
-        if ($parent -eq $candidate) { break }
-        $candidate = $parent
-    }
-    return $null
-}
-
-function Collect-Path {
-    $machinePath = Invoke-Check -Name 'Machine PATH' -ScriptBlock { [Environment]::GetEnvironmentVariable('Path', 'Machine') }
-    $userPath = Invoke-Check -Name 'User PATH' -ScriptBlock { [Environment]::GetEnvironmentVariable('Path', 'User') }
-    $lines = @("MachinePath=$machinePath", "UserPath=$userPath")
-    $entries = @($machinePath -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')) } | Where-Object { $_ } | Select-Object -Unique)
-    foreach ($entry in $entries) {
-        if (-not (Test-SafeLocalPath -Path $entry)) {
-            $lines += "Entry=$entry State=unresolved_or_nonlocal_skipped"
-            continue
-        }
-        if (Test-Path -LiteralPath $entry -PathType Container) {
-            $signal = Get-AclSignal -Path $entry
-            $lines += "Entry=$entry Owner=$($signal.Owner) State=$($signal.State)"
-            Add-AclFinding -Category 'machine-path' -Title "Machine PATH directory has a write-like ACL signal: $entry" `
-                -Signal $signal -Context 'Potential basename resolution by a privileged process'
-        }
-        else {
-            $parent = Get-NearestExistingParent -Path $entry
-            $lines += "Entry=$entry State=missing ExistingParent=$parent"
-            if ($parent) {
-                $signal = Get-AclSignal -Path $parent
-                if (@($signal.Allow).Count -gt 0) {
-                    Add-Finding -Severity 'MED' -Category 'machine-path' `
-                        -Title "Missing machine PATH entry has a write-like ancestor ACL: $entry" `
-                        -Evidence "MissingEntry=$entry`n$(Format-AclSignal $signal)" `
-                        -NextCheck 'Identify a privileged process that inherits this PATH and calls a command by basename; do not create the missing directory during reconnaissance.'
-                }
-            }
-        }
-    }
-    Add-Section -Title 'Machine and user PATH trust chain' -Lines $lines
 }
 
 function Collect-CredentialClues {
@@ -652,7 +662,8 @@ function Collect-CredentialClues {
             Add-Finding -Severity 'HIGH' -Category 'credential-clue' `
                 -Title 'Winlogon DefaultPassword value exists' `
                 -Evidence 'Registry value name is present; value data was not read or retained.' `
-                -NextCheck 'On the authorized lab target, manually assess whether the configured account has higher privileges. Avoid copying the password into reports.'
+                -NextCheck 'Check the configured logon identity and its privileges; review the value on the lab host if relevant.' `
+                -Commands @("reg.exe query 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' /v DefaultUserName", "reg.exe query 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' /v AutoAdminLogon")
         }
     }
 
@@ -671,7 +682,8 @@ function Collect-CredentialClues {
         Add-Finding -Severity 'MED' -Category 'credential-clue' `
             -Title "Unattended-installation file exists: $path" `
             -Evidence "Path=$path; Size=$($item.Length); Content was not read." `
-            -NextCheck 'Review only in the authorized lab and redact any credentials immediately; test reuse manually rather than storing values in the report.'
+            -NextCheck 'Review the referenced setup file for an account that could have higher privileges.' `
+            -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $path) -TotalCount 120")
     }
 
     try {
@@ -679,10 +691,11 @@ function Collect-CredentialClues {
         if ($historyPath -and (Test-Path -LiteralPath $historyPath -PathType Leaf)) {
             $historyItem = Get-Item -LiteralPath $historyPath -Force
             [void]$lines.Add("PowerShellHistory=$historyPath Size=$($historyItem.Length) ContentRead=false")
-            Add-Finding -Severity 'LOW' -Category 'user-trail' `
+            if ($historyItem.Length -gt 0) { Add-Finding -Severity 'MED' -Category 'user-trail' `
                 -Title 'PowerShell history file exists' `
                 -Evidence "Path=$historyPath; Size=$($historyItem.Length); Content was not read." `
-                -NextCheck 'Manually inspect only relevant commands on the authorized target and avoid retaining secrets in notes.'
+                -NextCheck 'Check for runas, remote sessions, backup scripts, and credentials associated with another account.' `
+                -Commands @("Get-Content -LiteralPath $(Quote-PowerShellLiteral $historyPath) -Tail 80") }
         }
     }
     catch { }
@@ -696,51 +709,12 @@ function Collect-CredentialClues {
     $secretNames = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '(?i)pass(word)?|passwd|secret|token|api[_-]?key|credential' } | Sort-Object)
     if ($secretNames.Count -gt 0) {
         [void]$lines.Add("CredentialLikeEnvironmentNames=$($secretNames -join ',') ValuesRead=false")
-        Add-Finding -Severity 'MED' -Category 'credential-clue' `
+        Add-Finding -Severity 'LOW' -Category 'credential-clue' `
             -Title 'Credential-like environment variable names are present' `
             -Evidence "Names=$($secretNames -join ','); values were not read or retained." `
             -NextCheck 'Trace where each variable is defined and whether it is reused by a higher-privilege service; keep values out of reports.'
     }
     Add-Section -Title 'Credential clues (values and file contents not collected)' -Lines $lines.ToArray()
-}
-
-function Resolve-SystemPath {
-    param([string]$Path)
-    if (-not $Path) { return $null }
-    $resolved = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
-    if ($resolved -match '^(?i)\\SystemRoot\\') { $resolved = $env:SystemRoot + $resolved.Substring(11) }
-    if ($resolved -match '^(?i)System32\\') { $resolved = Join-Path $env:SystemRoot $resolved }
-    return $resolved
-}
-
-function Collect-Drivers {
-    $drivers = Invoke-Check -Name 'Win32_SystemDriver' -ScriptBlock {
-        Get-CimInstance -ClassName Win32_SystemDriver -Property Name, DisplayName, State, StartMode, PathName
-    }
-    $lines = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($driver in @($drivers | Sort-Object Name)) {
-        $path = Resolve-SystemPath $driver.PathName
-        if ($Mode -eq 'Quick') {
-            if ($driver.State -eq 'Running') { [void]$lines.Add("Driver=$($driver.Name) State=$($driver.State) Mode=$($driver.StartMode) Path=$path") }
-            continue
-        }
-        $version = ''
-        $company = ''
-        $signature = ''
-        if ($path -and (Test-SafeLocalPath $path) -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            $item = Invoke-Check -Name "Driver metadata: $path" -ScriptBlock { Get-Item -LiteralPath $path -Force }
-            if ($item) { $version = $item.VersionInfo.FileVersion; $company = $item.VersionInfo.CompanyName }
-            if (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue) {
-                $sig = Invoke-Check -Name "Driver signature: $path" -ScriptBlock { Get-AuthenticodeSignature -LiteralPath $path }
-                if ($sig) { $signature = "$($sig.Status):$($sig.SignerCertificate.Subject)" }
-            }
-            $signal = Get-AclSignal -Path $path
-            Add-AclFinding -Category 'driver' -Title "Registered driver image has a write-like ACL signal: $($driver.Name)" `
-                -Signal $signal -Context "State=$($driver.State); Mode=$($driver.StartMode); Version=$version"
-        }
-        [void]$lines.Add("Driver=$($driver.Name) State=$($driver.State) Mode=$($driver.StartMode) Version=$version Company=$company Signature=$signature Path=$path")
-    }
-    Add-Section -Title 'Driver inventory' -Lines $lines.ToArray()
 }
 
 function Collect-LoopbackListeners {
@@ -763,33 +737,6 @@ function Collect-LoopbackListeners {
     }
 }
 
-function Collect-InstalledSoftware {
-    if ($Mode -ne 'Full') {
-        Add-Section -Title 'Installed software metadata' -Lines @('Skipped in Quick mode. Full mode reads uninstall registry metadata and never queries Win32_Product.')
-        return
-    }
-    $roots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
-    )
-    $lines = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root)) { continue }
-        $keys = Invoke-Check -Name "Software registry: $root" -ScriptBlock { Get-ChildItem -LiteralPath $root }
-        foreach ($key in @($keys)) {
-            try {
-                $name = Get-ItemPropertyValue -LiteralPath $key.PSPath -Name DisplayName -ErrorAction Stop
-                $softwareVersion = Get-ItemPropertyValue -LiteralPath $key.PSPath -Name DisplayVersion -ErrorAction SilentlyContinue
-                $publisher = Get-ItemPropertyValue -LiteralPath $key.PSPath -Name Publisher -ErrorAction SilentlyContinue
-                if ($name) { [void]$lines.Add("Name=$name Version=$softwareVersion Publisher=$publisher") }
-            }
-            catch { }
-        }
-    }
-    Add-Section -Title 'Installed software metadata' -Lines ($lines.ToArray() | Sort-Object -Unique)
-}
-
 function Invoke-DemoData {
     Add-Section -Title 'Synthetic Windows host' -Lines @(
         'ComputerName=DEMO-WIN11',
@@ -806,11 +753,14 @@ function Invoke-DemoData {
     Add-Finding -Severity 'HIGH' -Category 'service' `
         -Title 'Synthetic privileged service directory ACL signal' `
         -Evidence "Object=C:\Program Files\Demo App`nAllow=BUILTIN\Users Modify`nConsumer=LocalSystem" `
-        -NextCheck 'Confirm exact effective access and that the service consumes this same object.'
+        -NextCheck 'Confirm effective rights, service account, image path, and restart permissions.' `
+        -Commands @("sc.exe qc 'DemoUpdater'", "sc.exe sdshow 'DemoUpdater'", "Get-Acl -LiteralPath 'C:\Program Files\Demo App' | Format-List Owner,AccessToString")
     Add-Finding -Severity 'MED' -Category 'scheduled-task' `
         -Title 'Synthetic relative SYSTEM task action' `
         -Evidence 'Task=\Demo\Maintenance; Execute=helper.exe; Principal=SYSTEM' `
-        -NextCheck 'Resolve the task working directory and PATH, then verify control of the exact resolved helper.'
+        -NextCheck 'Resolve the task working directory and PATH, then verify control of the exact resolved helper.' `
+        -Commands (Get-TaskCheckCommands -Name 'Maintenance' -Path '\Demo\')
+    Add-Finding -Severity LOW -Category context -Title 'Ordinary inventory noise' -Evidence 'Normal system inventory' -NextCheck 'Not an action candidate.'
     return [pscustomobject][ordered]@{
         ComputerName = 'DEMO-WIN11'
         OS           = 'Windows 11 Pro (synthetic)'
@@ -831,13 +781,15 @@ function Get-SeverityCount {
 function Get-ReportObject {
     param([object]$HostContext)
     return [pscustomobject][ordered]@{
-        SchemaVersion = 'lpe-scope-oscp-v1'
+        SchemaVersion = 'lpe-scope-oscp-v2'
         Tool          = 'LPE-Scope Windows'
         ToolVersion   = $script:ToolVersion
         GeneratedAt   = [DateTimeOffset]::Now.ToString('o')
         Mode          = $Mode
         Demo          = [bool]$Demo
         ReadOnly      = $true
+        Focus         = 'oscp-lpe'
+        SuppressedInformational = $script:SuppressedFindings
         Host          = $HostContext
         Summary       = [ordered]@{
             Total    = $script:Findings.Count
@@ -892,6 +844,8 @@ function Write-TextReportFile {
             [void]$builder.AppendLine("[$severity] $($finding.Title) ($($finding.Category))")
             [void]$builder.AppendLine("Evidence: $($finding.Evidence)")
             [void]$builder.AppendLine("Next: $($finding.NextCheck)")
+            [void]$builder.AppendLine('Commands (PowerShell; run manually):')
+            foreach ($command in $finding.Commands) { [void]$builder.AppendLine("  $command") }
         }
     }
     [void]$builder.AppendLine('')
@@ -924,27 +878,33 @@ function Write-HtmlReportFile {
     $builder = New-Object Text.StringBuilder
     [void]$builder.AppendLine('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LPE-Scope Windows</title><style>')
     [void]$builder.AppendLine(':root{--bg:#08111f;--panel:#111d30;--panel2:#172842;--text:#eaf1fb;--muted:#9fb2ca;--blue:#54b8ff;--crit:#ff4d6d;--high:#ff9f43;--med:#ffd166;--low:#6ee7a2;--line:#29415f}*{box-sizing:border-box}body{margin:0;background:linear-gradient(145deg,#07101c,#0c1930 62%,#102541);color:var(--text);font:15px/1.55 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}main{max-width:1180px;margin:auto;padding:34px 22px 70px}header{border:1px solid var(--line);border-radius:18px;padding:26px;background:rgba(17,29,48,.95);box-shadow:0 20px 55px #0007}h1{margin:0 0 6px;font-size:30px}.accent{color:var(--blue)}.subtitle,.meta{color:var(--muted)}.meta{margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:18px 0}.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px}.stat b{display:block;font-size:25px}.crit b,.badge.crit{color:var(--crit)}.high b,.badge.high{color:var(--high)}.med b,.badge.med{color:var(--med)}.low b,.badge.low{color:var(--low)}section{margin-top:28px}h2{font-size:19px;margin:0 0 12px}.finding{background:var(--panel);border:1px solid var(--line);border-left:5px solid var(--line);border-radius:12px;padding:16px 18px;margin:11px 0}.finding.crit{border-left-color:var(--crit)}.finding.high{border-left-color:var(--high)}.finding.med{border-left-color:var(--med)}.finding.low{border-left-color:var(--low)}.badge{font-weight:800;margin-right:9px}.cat{color:var(--muted);font-size:12px}h3{display:inline;font-size:15px}dl{margin:11px 0 0;display:grid;grid-template-columns:90px 1fr;gap:5px 12px}dt{color:var(--muted)}dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}details{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:10px 0;overflow:hidden}summary{cursor:pointer;padding:14px 17px;background:var(--panel2);font-weight:700}pre{margin:0;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;color:#d7e2f0;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace}.notice{border:1px solid #755c20;background:#261f0d;padding:13px 16px;border-radius:12px;color:#ffe6a2}footer{color:var(--muted);margin-top:28px;font-size:12px}@media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}dl{grid-template-columns:1fr}main{padding:18px 12px 45px}}</style></head><body><main>')
-    [void]$builder.AppendLine("<header><h1>LPE-<span class='accent'>SCOPE</span> / WINDOWS</h1><div class='subtitle'>OSCP-focused, read-only, prioritized reconnaissance</div><div class='meta'><div>Host: <b>$(Html-Encode $Report.Host.ComputerName)</b></div><div>OS: <b>$(Html-Encode $Report.Host.OS)</b></div><div>Build: <b>$(Html-Encode $Report.Host.Build)</b></div><div>Identity: <b>$(Html-Encode $Report.Host.Identity)</b></div><div>Mode: <b>$(Html-Encode $Report.Mode)</b></div><div>Generated: <b>$(Html-Encode $Report.GeneratedAt)</b></div></div></header>")
-    [void]$builder.AppendLine("<div class='stats'><div class='stat'><b>$($Report.Summary.Total)</b>Total</div><div class='stat crit'><b>$($Report.Summary.Critical)</b>Critical</div><div class='stat high'><b>$($Report.Summary.High)</b>High</div><div class='stat med'><b>$($Report.Summary.Medium)</b>Medium</div><div class='stat low'><b>$($Report.Summary.Low)</b>Low</div></div><div class='notice'>Candidates are not proof of exploitability. No state-changing validation was performed.</div>")
-    [void]$builder.AppendLine('<section><h2>Action queue</h2>')
+    [void]$builder.AppendLine('<style>.commands{background:#071321;border:1px solid #305d51;border-radius:8px;margin-top:12px}.commands pre{color:#93efbc;padding:12px 16px}.command-label{color:#93efbc;padding:8px 16px;border-bottom:1px solid #305d51;font-size:12px}.filters{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}button{border:1px solid #4a6483;border-radius:7px;background:#172842;color:#eaf1fb;padding:8px 13px;cursor:pointer}button[aria-pressed=true]{background:#284769;border-color:#54b8ff}.copy{float:right;padding:3px 10px;margin:-2px 0}.meta{overflow-wrap:anywhere}.notice{font-size:13px}article[hidden]{display:none}</style>')
+    [void]$builder.AppendLine("<header><h1>LPE-<span class='accent'>SCOPE</span> / WINDOWS</h1><div class='subtitle'>OSCP LPE / priority + evidence + next commands</div><div class='meta'><div>Host: <b>$(Html-Encode $Report.Host.ComputerName)</b></div><div>Build: <b>$(Html-Encode $Report.Host.Build)</b></div><div>Identity: <b>$(Html-Encode $Report.Host.Identity)</b></div><div>Mode: <b>$(Html-Encode $Report.Mode)</b></div></div></header>")
+    [void]$builder.AppendLine("<style>.stats{grid-template-columns:repeat(4,1fr)}@media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}}</style><div class='stats'><div class='stat'><b>$($Report.Summary.Total)</b>Candidates</div><div class='stat crit'><b>$($Report.Summary.Critical)</b>Critical</div><div class='stat high'><b>$($Report.Summary.High)</b>Check first</div><div class='stat med'><b>$($Report.Summary.Medium)</b>Possible</div></div>")
+    [void]$builder.AppendLine('<section><h2>Action queue</h2><div class="filters"><button data-filter="all" aria-pressed="true">All candidates</button><button data-filter="CRIT">Critical</button><button data-filter="HIGH">High</button><button data-filter="MED">Possible</button></div>')
+    [void]$builder.AppendLine('<style>code{font:inherit}.commands pre{font-size:14px;line-height:1.65}.finding h3{overflow-wrap:anywhere}.subtitle{overflow-wrap:anywhere}</style>')
     foreach ($severity in @('CRIT', 'HIGH', 'MED', 'LOW')) {
         foreach ($finding in @($Report.Findings | Where-Object { $_.Severity -eq $severity })) {
             $class = $finding.Severity.ToLowerInvariant()
-            [void]$builder.AppendLine("<article class='finding $class'><span class='badge $class'>[$(Html-Encode $finding.Severity)]</span><h3>$(Html-Encode $finding.Title)</h3> <span class='cat'>$(Html-Encode $finding.Category)</span><dl><dt>Evidence</dt><dd>$(Html-Encode $finding.Evidence)</dd><dt>Next</dt><dd>$(Html-Encode $finding.NextCheck)</dd></dl></article>")
+            $evidenceLines = @($finding.Evidence -split "`r?`n" | Where-Object { $_ })
+            $evidencePreview = ($evidenceLines | Select-Object -First 3) -join "`n"
+            $extraEvidence = ''
+            if ($evidenceLines.Count -gt 3) { $extraEvidence = "<details><summary>All evidence</summary><pre>$(Html-Encode $finding.Evidence)</pre></details>" }
+            [void]$builder.AppendLine("<article class='finding $class' data-severity='$severity'><span class='badge $class'>[$severity]</span><h3>$(Html-Encode $finding.Title)</h3> <span class='cat'>$(Html-Encode $finding.Category)</span><dl><dt>Evidence</dt><dd>$(Html-Encode $evidencePreview)</dd><dt>Confirm</dt><dd>$(Html-Encode $finding.NextCheck)</dd></dl>$extraEvidence<div class='commands'><div class='command-label'>NEXT COMMANDS / PowerShell / manual<button class='copy'>Copy</button></div><pre><code>$(Html-Encode ($finding.Commands -join "`n"))</code></pre></div></article>")
         }
     }
-    [void]$builder.AppendLine('</section><section><h2>Evidence notebook</h2>')
+    [void]$builder.AppendLine('</section><section><details><summary>Supporting evidence and collection details</summary>')
     $index = 0
     foreach ($section in $Report.Sections) {
         $index++
         [void]$builder.AppendLine(("<details><summary>{0:D2} - {1}</summary><pre>{2}</pre></details>" -f $index, (Html-Encode $section.Title), (Html-Encode ($section.Lines -join "`n"))))
     }
-    [void]$builder.AppendLine('</section><section><h2>Collector errors</h2>')
+    [void]$builder.AppendLine('</details></section><section><details><summary>Collector errors</summary>')
     if (@($Report.Errors).Count -eq 0) { [void]$builder.AppendLine('<div class="finding low">No collector errors recorded.</div>') }
     foreach ($entry in $Report.Errors) { [void]$builder.AppendLine("<article class='finding med'><h3>$(Html-Encode $entry.Check)</h3><pre>$(Html-Encode $entry.Error)</pre></article>") }
-    [void]$builder.AppendLine('</section><section><h2>Safety stats</h2><details open><summary>Measured activity</summary><pre>')
+    [void]$builder.AppendLine('</details></section><section><details><summary>Collection counters</summary><pre>')
     foreach ($key in $Report.SafetyStats.Keys) { [void]$builder.AppendLine("$(Html-Encode $key)=$(Html-Encode $Report.SafetyStats[$key])") }
-    [void]$builder.AppendLine('</pre></details></section><footer>Generated by LPE-Scope Windows. NetworkRequests=0; TargetMutations=0; ExploitsExecuted=0; SecretsRetained=0.</footer></main></body></html>')
+    [void]$builder.AppendLine('</pre></details></section><footer>LPE-Scope Windows. Green commands are suggestions to run manually; the report never executes them.</footer></main><script>document.querySelectorAll("[data-filter]").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll("[data-filter]").forEach(x=>x.setAttribute("aria-pressed",String(x===b)));document.querySelectorAll("[data-severity]").forEach(x=>x.hidden=b.dataset.filter!=="all"&&x.dataset.severity!==b.dataset.filter)}));document.querySelectorAll(".copy").forEach(b=>b.addEventListener("click",async()=>{const c=b.closest(".commands").querySelector("code");try{await navigator.clipboard.writeText(c.textContent);b.textContent="Copied"}catch(e){const r=document.createRange();r.selectNodeContents(c);getSelection().removeAllRanges();getSelection().addRange(r);b.textContent="Select + Ctrl+C"}}));</script></body></html>')
     return Write-Utf8File -Path $Path -Content $builder.ToString()
 }
 
@@ -956,18 +916,26 @@ function Write-JsonReportFile {
 function Show-Summary {
     param([object]$Report)
     Write-Ui -Text ''
-    Write-Ui -Text '====================================================================' -Level Header
     Write-Ui -Text "ACTION QUEUE - $($Report.Summary.Total) prioritized candidates" -Level Header
-    Write-Ui -Text '====================================================================' -Level Header
+    Write-Ui -Text 'CRIT/HIGH = check first | MED = needs context | green = next commands' -Level Muted
+    $shown = 0
     foreach ($severity in @('CRIT', 'HIGH', 'MED', 'LOW')) {
         foreach ($finding in @($Report.Findings | Where-Object { $_.Severity -eq $severity })) {
+            if (-not ($AllFindings -or $Details) -and $shown -ge $Top) { continue }
+            $shown++
             $level = switch ($severity) { 'CRIT' { 'Critical' } 'HIGH' { 'High' } 'MED' { 'Medium' } default { 'Low' } }
             Write-Ui -Text ''
-            Write-Ui -Text "[$severity] $($finding.Title) ($($finding.Category))" -Level $level
-            Write-Ui -Text "  Evidence: $($finding.Evidence)"
-            Write-Ui -Text "  Next:     $($finding.NextCheck)" -Level Header
+            Write-Ui -Text "[$shown][$severity] $($finding.Title)" -Level $level
+            $evidenceLines = @($finding.Evidence -split "`r?`n" | Where-Object { $_ })
+            if (-not $Details) { $evidenceLines = @($evidenceLines | Select-Object -First 3) }
+            foreach ($line in $evidenceLines) { Write-Ui -Text "  | $line" -Level Muted }
+            Write-Ui -Text "  Confirm: $($finding.NextCheck)"
+            Write-Ui -Text '  Next commands (PowerShell):' -Level Header
+            foreach ($command in $finding.Commands) { Write-Ui -Text "    $command" -Level Command }
         }
     }
+    if ($shown -lt $Report.Summary.Total) { Write-Ui -Text "Showing $shown/$($Report.Summary.Total). Use -AllFindings or HTML/JSON for all candidates." -Level Medium }
+    if (@($Report.Errors).Count -gt 0) { Write-Ui -Text "$(@($Report.Errors).Count) collection errors; see the report for coverage gaps." -Level Medium }
     if ($Report.Summary.Total -eq 0) { Write-Ui -Text 'No high-signal candidates found. Continue manual enumeration.' -Level Low }
 }
 
@@ -980,16 +948,13 @@ if ($Demo) {
     $hostContext = Invoke-DemoData
 }
 else {
-    $hostContext = Collect-SystemAndToken
-    Collect-Policies
-    Collect-Services
-    Collect-ScheduledTasks
-    Collect-Autoruns
-    Collect-Path
-    Collect-CredentialClues
-    Collect-Drivers
-    Collect-LoopbackListeners
-    Collect-InstalledSoftware
+    $hostContext = Invoke-Check -Name 'System and token collector' -ScriptBlock { Collect-SystemAndToken }
+    if ($null -eq $hostContext) {
+        $hostContext = [pscustomobject]@{ ComputerName=$env:COMPUTERNAME; OS='Unavailable'; Version=''; Build=''; Architecture=''; Identity=$env:USERNAME; Integrity='Unknown'; IsAdmin=$false }
+    }
+    foreach ($collector in @('Collect-Policies', 'Collect-Services', 'Collect-ScheduledTasks', 'Collect-CredentialClues', 'Collect-LoopbackListeners')) {
+        Invoke-Check -Name $collector -ScriptBlock { & $collector } | Out-Null
+    }
 }
 
 $requestedOutputs = 0
