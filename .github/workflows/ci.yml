@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   linux:
-    name: Linux syntax and CLI
+    name: Linux synthetic report and candidate tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +22,7 @@ jobs:
           bash -n linux/lpe-scope.sh
           bash linux/lpe-scope.sh --version
           bash linux/lpe-scope.sh --help >/dev/null
+          bash tests/test-linux.sh
 
   windows:
     name: Windows synthetic report test
